@@ -27,11 +27,11 @@ module birthday(
  
     reg [23:0] counter = 24'd0;
     reg divclk = 1'b0;
- 
+
     reg [5:0] seconds = '0;
- 
+
     localparam PERIOD = 6'd9;
- 
+
     /* Clock Divider: 100MHz -> 1Hz */
     always @(posedge clk)
     begin
@@ -49,33 +49,31 @@ module birthday(
             counter <= counter + 1'd1;
         end
     end
- 
+
     logic [3:0] div_counter = 0;
     wire x;
     wire y;
     wire z;
- 
+
     assign x = div_counter[2];
     assign y = div_counter[1];
     assign z = div_counter[0];
- 
- 
+
     always_ff @(posedge divclk) begin
         div_counter <= div_counter + 1'b1;
     end
- 
- 
-    always_comb begin
-        seg[0] = !(!y && !z || x && y);              // a
-        seg[1] = !(!y && !z || !x && z || x && !z);  // b
-        seg[2] = !(!y && !z || !x && z || x && y);   // c
-        seg[3] = !(!y && !z || x && y);              // d
-        seg[4] = !(!y && !z || x && y);              // e
-        seg[5] = !(!y && !z || x && y);              // f
-        seg[6] = !(x && z || !x && y && !z);         // g
-        seg[7] = 1'b1;                               // decimal point off
-    end
- 
-    assign an = 4'h0;
- 
+
+    always_comb begin 
+        seg[0] = !(!y && !z || x && y);
+        seg[1] = !(!y && !z || !x && z || x && !z);
+        seg[2] = !(!y && !z || !x && z || x && y);
+        seg[3] = !(!y && !z || x && y);
+        seg[4] = !(!y && !z || x && y);
+        seg[5] = !(!y && !z || x && y);
+        seg[6] = !(x && z || !x && y && !z);
+        seg[7] = 1'b1;
+
+  end
+
+  assign an = 4'h0; 
 endmodule
