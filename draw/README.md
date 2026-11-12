@@ -1,0 +1,74 @@
+# draw: digit-drawing demo
+
+Draw a digit on the laptop. The app shows what the board predicts next to the
+golden model's prediction. The board also puts its digit on the seven-segment
+display.
+
+Needs `MNIST/artifacts/qmodel.npz`, so run `python -m MNIST.build_all` once
+first. On openSUSE, tkinter comes from `sudo zypper install python311-tk`.
+
+```sh
+python -m draw.draw_app                                  # Offline: golden.py only
+python -m draw.draw_app --board --port /dev/ttyUSB0      # with the Blackboard
+python -m draw.protocol fake-board                       # no board? a pty that answers like one
+python -m draw.draw_app --screenshot draw/screenshot.png # picture of the window, no display needed
+```
+
+![The demo window after drawing a 3](screenshot.png)
+
+The picture is rendered offscreen by `--screenshot`, with the board's answer
+simulated from the golden model. The live window uses the system fonts, so
+text looks slightly different.
+
+| Input | Action |
+| --- | --- |
+| Mouse drag | Draw (white round brush, 10 px radius) |
+| Release | Predict after 300 ms |
+| Enter / Predict | Predict now |
+| Esc / Clear | Clear the canvas |
+| 0-9 | Save the drawing as `draw/samples/<label>_<n>.npz` |
+| Offline / Board switch, Port, Baud | Choose the backend. The serial port opens on first use and reopens if Port or Baud changes |
+| Hover a logit row | Exact golden and board values for that class |
+
+The window has three cards:
+
+- **Draw**: the 280x280 canvas. It shows the same image that gets preprocessed.
+- **Model input**: the preprocessed 28x28 input at 5x scale (the main debugging
+  aid), with the ink bounding box and the centring shift.
+- **Results**: the golden digit, the board's digit on a seven-segment display
+  like the Blackboard's, a verdict line (bit-exact or not, cycle count and
+  round-trip time), and the int8 logits as bars. Golden is always blue and the
+  board always orange. The display shows `-` while waiting and `E` on an error.
+
+The look lives in `ui.py`: `paint(scene, state)` draws the whole window from a
+small state object, either onto the Tk canvas or into an offscreen image.
+Colours are the `UI_*` tokens in `MNIST/config.py`.
+
+## Preprocessing (`preprocess()`, no tkinter needed)
+
+Crop to the drawn pixels, resize so the longer side is 20 px (LANCZOS), paste
+centred into 28x28, shift so the centre of mass sits at (14, 14), blur with
+sigma 0.5, then x = pixel >> 1. Real MNIST digits also centre at (14.0, 14.0)
+and their longer side is always 20 px. Sigma 0.5 scored best on training
+images (`PRE_BLUR_SIGMA` in `MNIST/config.py`). Upscaled and thresholded MNIST
+test digits keep 97.1 % accuracy, against 97.35 % for the originals (test 12
+allows a 2-point drop).
+
+## Samples
+
+Press a digit key after drawing to save a labelled sample. Commit the files:
+`pytest` checks that preprocessing still gives the same result for every
+sample, and once there are 20 or more it checks the >= 90 % accuracy target.
+
+## Serial protocol (`protocol.py`)
+
+| Direction | Frame |
+| --- | --- |
+| Laptop -> board | `A5 5A 'I'`, 784 bytes of x, checksum = sum mod 256 (788 B, about 70 ms) |
+| Board -> laptop | `A5 5A 'R'`, digit, 16 int8 logits, cycles u32 LE, checksum of those 21 bytes (25 B) |
+| Board -> laptop | `A5 5A 'E'`, error code (4 B) |
+
+The reader resyncs on `A5 5A`, so debug prints from the board are harmless.
+Each request times out after 2 s and is retried once. The guide doesn't define
+error codes yet; the codes in `config.BOARD_ERRORS` are a proposal for the
+firmware owner.

@@ -1,0 +1,8 @@
+# Python 3.11+ in a venv. Versions are the ones the toolchain was validated with.
+numpy>=2.0
+torch>=2.4
+torchvision>=0.19
+pillow>=10
+pyserial>=3.5
+matplotlib>=3.8
+pytest>=8
