@@ -17,14 +17,16 @@ module mx4_decoder
 
   logic [1:0] counter = '0;
   logic [1:0] counter3 = '0;
+  logic [16:0] refresh = '0;   // 100 MHz / 2^17 = 763 Hz per digit, about 190 Hz per frame
   logic [2:0] popcount;
 
   logic [6:0] dout[4];
 
 
   always_ff @(posedge clk) begin
-    counter <= counter + 1'b1;
-    counter3 <= (counter3 == 2'd2) ? '0 : counter3 + 1'b1;
+    refresh <= refresh + 1'b1;
+    counter <= (refresh == '0) ? counter + 1'b1 : counter;
+    counter3 <= (refresh == '0) ? ((counter3 == 2'd2) ? '0 : counter3 + 1'b1) : counter3;
   end
 
 
