@@ -6,6 +6,10 @@ check(prog) -> list of violation strings (empty = clean)
 Tiles 0..P-1 are pinned in WMEM by PRELOAD; tiles P..799 stream through two
 32-tile staging slots, in stream order, chunk c in STAGE[c % 2] (prefetch on)
 or always STAGE0 (prefetch off).
+
+Host-pushed DMA (spec 1.1.0): the ARM sends the DDR data over one AXI-Stream
+and the hardware hands it to the DMA_LOADs in issue order. stream_segments(prog)
+lists what to send for one run of a program, in order.
 """
 from __future__ import annotations
 
@@ -140,6 +144,45 @@ def gen_infer(P: int, prefetch: bool, B: int, s1: int, s2: int) -> list[int]:
     return prog
 
 
+class Segment(NamedTuple):
+    """A contiguous run of DDR bytes the ARM pushes: `nbytes` from buffer `base` at `off`."""
+    base: int      # C.BASE_W (weight blob) or C.BASE_X (input batch)
+    off: int
+    nbytes: int
+
+
+def stream_segments(prog: Iterable[int]) -> list[Segment]:
+    """The data one run of `prog` consumes from the host stream, in order.
+
+    One entry per DMA_LOAD, in issue order, with neighbours merged when they
+    are contiguous in the same DDR buffer. The hardware counts beats and
+    ignores TLAST, so the ARM may send each segment as its own transfer or
+    copy them back to back into one buffer and send that as one transfer.
+    """
+    segs: list[Segment] = []
+    for w in prog:
+        d = isa.decode(w)
+        if d["op"] != "DMA_LOAD":
+            continue
+        n = d["len64"] * C.DDR_ALIGN
+        if segs and segs[-1].base == d["base"] and segs[-1].off + segs[-1].nbytes == d["ddr_off"]:
+            segs[-1] = segs[-1]._replace(nbytes=segs[-1].nbytes + n)
+        else:
+            segs.append(Segment(d["base"], d["ddr_off"], n))
+    return segs
+
+
+def stream_bytes(segments: Iterable[Segment], ddr: dict[int, bytes]) -> bytes:
+    """Concatenate the segments' bytes; ddr maps base -> that DDR buffer."""
+    out = bytearray()
+    for s in segments:
+        src = ddr[s.base]
+        if s.off + s.nbytes > len(src):
+            raise ValueError(f"segment {s} runs past its {len(src)}-byte buffer")
+        out += src[s.off:s.off + s.nbytes]
+    return bytes(out)
+
+
 def mix(prog: Iterable[int]) -> dict[str, int]:
     cnt = Counter(isa.decode(w)["op"] for w in prog)
     return {op: cnt.get(op, 0) for op in C.OPCODES}
@@ -160,6 +203,8 @@ def compile(P: int, prefetch: bool, B: int, q: QModel) -> Compiled:  # noqa: A00
         "ddr_bytes_per_batch": predicted_ddr_bytes(P, B),
         "weight_bytes_per_batch": C.TILE_BYTES * (C.N_TILES - P),
         "input_bytes_per_batch": C.DDR_ALIGN * input_len64(B),
+        "stream_preload": stream_segments(preload),
+        "stream_infer": stream_segments(infer),
     }
     return Compiled(preload, infer, memmap(P, B), stats)
 

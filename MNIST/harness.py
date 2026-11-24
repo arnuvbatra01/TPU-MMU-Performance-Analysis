@@ -174,7 +174,7 @@ def figures(rows: list[dict], f_clk: float = C.F_CLK_HZ, out_dir: Path = C.FIGUR
     from matplotlib.lines import Line2D
 
     _style(plt)
-    note = "Model prediction (perfmodel.py), not measured." if fake else ""
+    note = "Model prediction (matches RTL simulation), not measured." if fake else ""
     bad = [r for r in rows if r["bitexact_fail"] > 0]
     if bad:
         warnings.warn("excluded from figures 1-3 (bitexact_fail > 0): "

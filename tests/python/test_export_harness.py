@@ -29,12 +29,35 @@ def test_11_headers_compile(exported, tmp_path):
     out, _ = exported
     src = tmp_path / "t.c"
     src.write_text('#include "weights.h"\n#include "inputs.h"\n#include "program.h"\n'
+                   '#include "tpu_regs.h"\n'
                    "int main(void) { return W_BLOB[0] + labels[0] + golden_logits[0][0]"
-                   " + X_BATCHES[0][0] + (int)TPU_CONFIGS[TPU_DEMO_CONFIG_INDEX].B; }\n")
+                   " + X_BATCHES[0][0] + (int)TPU_CONFIGS[TPU_DEMO_CONFIG_INDEX].B"
+                   " + (int)TPU_CONFIGS[0].infer_xfers[TPU_CONFIGS[0].n_infer_xfers - 1].bytes"
+                   " + (int)TPU_REG_OUT_HI(1) + (int)TPU_CTRL_START; }\n")
     r = subprocess.run([gcc, "-std=c99", "-Wall", "-c", "-I", str(out), str(src),
                         "-o", str(tmp_path / "t.o")], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "warning" not in r.stderr, r.stderr
+
+
+def test_program_h_transfer_lists_and_register_map(exported, q):
+    """Spec 1.1.0: program.h lists what the ARM pushes; tpu_regs.h mirrors config.REGS."""
+    out, manifest = exported
+    ph = (out / "program.h").read_text()
+    # P = 100: PRELOAD pushes the pinned tiles then the biases; INFER the batch then the rest
+    assert "2, {{0, 0, 6400}, {0, 51200, 320}}, 2, {{1, 0, 6272}, {0, 6400, 44800}}}" in ph
+    # demo (P = 800, B = 1): the whole blob in one transfer, then one padded image per run
+    assert "1, {{0, 0, 51520}}, 1, {{1, 0, 832}}}" in ph
+    assert "#define TPU_MAX_STREAM_BYTES 57472" in ph
+    for cfg in manifest["configs"]:
+        c = compiler.compile(cfg["P"], cfg["prefetch"], cfg["B"], q)
+        assert cfg["stream_infer"] == [list(s) for s in c.stats["stream_infer"]]
+        assert cfg["stream_preload"] == [list(s) for s in c.stats["stream_preload"]]
+    rh = (out / "tpu_regs.h").read_text()
+    assert C.SPEC_VERSION in rh
+    for name, off in C.REGS.items():
+        assert any(line.split() == ["#define", f"TPU_REG_{name}", f"0x{off:02X}u"]
+                   for line in rh.splitlines()), name
 
 
 def test_11_mem_files_are_16_hex_digits(exported):

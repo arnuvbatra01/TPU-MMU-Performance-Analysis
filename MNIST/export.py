@@ -5,7 +5,9 @@ artifacts/
   inputs.h / .bin      first 1,000 test images as 125 B=8 batches,
                        labels[], golden_logits[1000][16]              -> ARM firmware
   inputs_incbin.S      optional .incbin stub for inputs.bin           -> ARM firmware
-  program.h            PROG_<id>[] per config + TPU_CONFIGS[] table   -> ARM firmware
+  program.h            PROG_<id>[] per config + TPU_CONFIGS[] table,
+                       with the DMA transfers to push for each program -> ARM firmware
+  tpu_regs.h           AXI4-Lite register map of the accelerator      -> ARM firmware
   wblob.mem, xbatch0.mem, prog_<id>.mem                               -> cocotb
   golden_vectors.npz + golden/*.mem   64 images, all intermediates    -> cocotb / Verilator
   manifest.json        SPEC_VERSION and sha256 of every file
@@ -26,7 +28,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from . import config as C
-from . import compiler, data, golden, layout
+from . import compiler, data, golden, layout, rtlgen
 
 GOLDEN_README = """Golden vectors (SPEC_VERSION {ver}), {n} MNIST test images 0..{last}.
 All files: one 64-bit word per line, %016x, byte i of a word in bits [8i+7:8i].
@@ -116,23 +118,48 @@ def write_inputs(out: Path, x: np.ndarray, labels: np.ndarray, logits: np.ndarra
         "    .global X_BATCHES_BIN_END\nX_BATCHES_BIN_END:\n")
 
 
+def _c_xfers(segs: list[compiler.Segment]) -> str:
+    return ", ".join(f"{{{s.base}, {s.off}, {s.nbytes}}}" for s in segs)
+
+
 def write_program_h(path: Path, compiled: list[tuple[C.SweepConfig, compiler.Compiled]],
                     q: golden.QModel) -> None:
     s = _header("TPU_PROGRAM_H", "Accelerator programs: PRELOAD then INFER per config.")
+    max_stream = max(sum(x.nbytes for x in c.stats[k]) for _, c in compiled
+                     for k in ("stream_preload", "stream_infer"))
     s += (f"#define TPU_N_CONFIGS {len(compiled)}\n#define TPU_IMEM_INSTRS {C.IMEM_INSTRS}\n"
           f"#define TPU_S1 {q.s1}\n#define TPU_S2 {q.s2}\n\n"
+          "/* DMA data is pushed by the ARM (AXI DMA, MM2S) in the order the program's\n"
+          " * DMA_LOADs issue. For one run of a program, send its transfers in order:\n"
+          " * `bytes` bytes starting `off` bytes into W_BLOB (base 0) or into the\n"
+          " * current X batch (base 1). The hardware counts beats and ignores TLAST, so\n"
+          " * either send one DMA transfer per entry, or copy the entries back to back\n"
+          " * into one buffer and send a single transfer (no software between them,\n"
+          " * which keeps the hardware cycle counters clean). Start the transfer before\n"
+          " * writing START: the accelerator takes the data only when it asks for it. */\n"
+          f"#define TPU_XFER_BASE_W {C.BASE_W}\n#define TPU_XFER_BASE_X {C.BASE_X}\n"
+          f"#define TPU_MAX_XFERS 2\n"
+          f"#define TPU_MAX_STREAM_BYTES {max_stream}  /* largest single-buffer stream */\n\n"
+          "typedef struct {\n    uint8_t base;   /* TPU_XFER_BASE_W or TPU_XFER_BASE_X */\n"
+          "    uint32_t off;   /* byte offset into that buffer */\n"
+          "    uint32_t bytes; /* multiple of 64 */\n} tpu_xfer_t;\n\n"
           "typedef struct {\n    const char *id;\n    const uint64_t *prog; /* PRELOAD then INFER */\n"
           "    uint32_t len;         /* total instructions */\n"
           "    uint32_t pc_infer;    /* first INFER instruction */\n"
           "    uint32_t P;           /* pinned tiles */\n    uint32_t prefetch;\n"
           "    uint32_t B;           /* batch size */\n"
           "    uint32_t ddr_bytes;   /* predicted DDR bytes per INFER batch */\n"
-          "    uint32_t ddr_bytes_preload;\n} tpu_config_t;\n\n")
+          "    uint32_t ddr_bytes_preload;\n"
+          "    uint32_t n_preload_xfers;\n    tpu_xfer_t preload_xfers[TPU_MAX_XFERS];\n"
+          "    uint32_t n_infer_xfers;\n    tpu_xfer_t infer_xfers[TPU_MAX_XFERS];\n"
+          "} tpu_config_t;\n\n")
     rows = []
     for i, (cfg, c) in enumerate(compiled):
         name = f"PROG_{cfg.id.upper()}"
         words = c.preload + c.infer
         st = c.stats
+        pre, inf = st["stream_preload"], st["stream_infer"]
+        assert 1 <= len(pre) <= 2 and 1 <= len(inf) <= 2, (cfg.id, pre, inf)
         s += (f"/* [{i}] {cfg.id}: P={cfg.P} prefetch={int(cfg.prefetch)} B={cfg.B} */\n"
               f"#define {name}_LEN {len(words)}\n#define {name}_PC_INFER {len(c.preload)}\n"
               f"#define {name}_P {cfg.P}\n#define {name}_PREFETCH {int(cfg.prefetch)}\n"
@@ -140,7 +167,8 @@ def write_program_h(path: Path, compiled: list[tuple[C.SweepConfig, compiler.Com
               f"const uint64_t {name}[{len(words)}] = {{\n{_c_u64(words)}\n}};\n\n")
         rows.append(f"    {{\"{cfg.id}\", {name}, {name}_LEN, {name}_PC_INFER, {cfg.P}, "
                     f"{int(cfg.prefetch)}, {cfg.B}, {st['ddr_bytes_per_batch']}, "
-                    f"{st['ddr_bytes_preload']}}},")
+                    f"{st['ddr_bytes_preload']},\n"
+                    f"     {len(pre)}, {{{_c_xfers(pre)}}}, {len(inf)}, {{{_c_xfers(inf)}}}}},")
         if cfg.id == C.DEMO_ID:
             s += f"#define TPU_DEMO_CONFIG_INDEX {i}\n\n"
     s += "const tpu_config_t TPU_CONFIGS[TPU_N_CONFIGS] = {\n" + "\n".join(rows) + "\n};\n\n"
@@ -212,6 +240,7 @@ def export_all(configs: Iterable[C.SweepConfig], q: golden.QModel | None = None,
     write_weights_h(out / "weights.h", blob)
     write_inputs(out, x_in, y_in.astype(np.uint8), logits_in)
     write_program_h(out / "program.h", compiled, q)
+    (out / "tpu_regs.h").write_text(rtlgen.regs_h_text())
 
     mem_files = [out / "wblob.mem", out / "xbatch0.mem"]
     layout.write_mem(mem_files[0], layout.to_words(blob))
@@ -230,7 +259,9 @@ def export_all(configs: Iterable[C.SweepConfig], q: golden.QModel | None = None,
         "spec_version": C.SPEC_VERSION,
         "configs": [{"id": cfg.id, "P": cfg.P, "prefetch": cfg.prefetch, "B": cfg.B,
                      **{k: c.stats[k] for k in ("n_preload", "n_infer", "n_total", "pc_infer",
-                                                "ddr_bytes_per_batch", "ddr_bytes_preload")}}
+                                                "ddr_bytes_per_batch", "ddr_bytes_preload")},
+                     "stream_preload": [list(x) for x in c.stats["stream_preload"]],
+                     "stream_infer": [list(x) for x in c.stats["stream_infer"]]}
                     for cfg, c in compiled],
         "files": {str(p.relative_to(out)): _sha(p) for p in files},
     }

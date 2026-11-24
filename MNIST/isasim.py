@@ -6,8 +6,14 @@ golden.py bit for bit: compiler bugs show up as sim != golden, RTL bugs as
 RTL != sim.
 
 DMA model: DMA_LOAD captures its source bytes, poisons the destination words
-(the whole staging slot for a staging DMA, per obligation 2) and clears done[tag]; WAIT delivers the data, clears the poison and sets
-done[tag]. Any read of a poisoned (or never-written) word raises HazardError.
+(the whole staging slot for a staging DMA, per obligation 2) and clears
+done[tag]; WAIT delivers the data, clears the poison and sets done[tag]. Any
+read of a poisoned (or never-written) word raises HazardError.
+
+Host-pushed stream (spec 1.1.0): the hardware gives each DMA_LOAD the next
+bytes the ARM sends, whatever its ddr_off says. So when execute() is given the
+segments the host will push, every DMA_LOAD must ask for exactly the next
+bytes of that stream and HALT must leave none unread.
 
 API: run(preload, infer, blob, batches) -> (logits int8 [N, 16], stats)
 """
@@ -21,7 +27,7 @@ import numpy as np
 
 from . import config as C
 from . import golden, isa, layout
-from .compiler import dma_guard_range
+from .compiler import Segment, dma_guard_range, stream_segments
 
 
 class HazardError(RuntimeError):
@@ -63,6 +69,7 @@ class Machine:
         self.ddr_bytes = 0
         self.block_open = False
         self.block_rows = 0
+        self.stream: list[Segment] | None = None   # what the host has left to push
 
     # ------------------------------------------------------------------
     def set_x(self, x_bytes: bytes) -> None:
@@ -90,9 +97,15 @@ class Machine:
         self.written[mem][lo:lo + n] = True
 
     # ------------------------------------------------------------------
-    def execute(self, prog: Sequence[int], name: str, tags: Iterable[int] | None = None) -> Counter:
-        """Run one program to HALT. Returns the dynamic instruction mix."""
+    def execute(self, prog: Sequence[int], name: str, tags: Iterable[int] | None = None,
+                stream: Iterable[Segment] | None = None) -> Counter:
+        """Run one program to HALT. Returns the dynamic instruction mix.
+
+        stream: the segments the host pushes for this run, in order (None = do
+        not model the stream; each DMA_LOAD then reads DDR at its own ddr_off).
+        """
         allowed = set(range(C.N_TAGS) if tags is None else tags)
+        self.stream = None if stream is None else list(stream)
         counts: Counter = Counter()
         decoded = []
         for pc, w in enumerate(prog):
@@ -136,6 +149,9 @@ class Machine:
                     raise HazardError(name, pc, "HALT with an un-ACTIVATEd block (obligation 5)")
                 if pc != len(decoded) - 1:
                     raise HazardError(name, pc, "HALT is not the last instruction")
+                if self.stream:
+                    left = sum(s.nbytes for s in self.stream)
+                    raise HazardError(name, pc, f"HALT with {left} host stream bytes unread")
                 return counts
             pc += 1
 
@@ -163,12 +179,29 @@ class Machine:
         if self.poison[mem][g_lo:g_hi].any():
             raise HazardError(name, pc, f"DMA into {mem}[{lo}:{lo + nwords}] overlaps a "
                                         "DMA in flight")
+        self._take_stream(name, pc, d["base"], d["ddr_off"], nbytes)
         raw = src[d["ddr_off"]:d["ddr_off"] + nbytes]
         data = np.frombuffer(raw, dtype=np.int8).reshape(nwords, C.WORD_BYTES).copy()
         self.pending[tag] = _Dma(mem, lo, data, (g_lo, g_hi))
         self.poison[mem][g_lo:g_hi] = True
         self.done[tag] = False
         self.ddr_bytes += nbytes
+
+    def _take_stream(self, name: str, pc: int, base: int, off: int, nbytes: int) -> None:
+        """The DMA_LOAD at pc must consume exactly the next bytes the host pushes."""
+        if self.stream is None:
+            return
+        if not self.stream:
+            raise HazardError(name, pc, "DMA_LOAD issued but the host stream is exhausted")
+        seg = self.stream[0]
+        if (seg.base, seg.off) != (base, off) or seg.nbytes < nbytes:
+            raise HazardError(name, pc, f"DMA_LOAD wants {nbytes} B of buffer {base} at offset "
+                                        f"{off}, but the host stream is at buffer {seg.base} "
+                                        f"offset {seg.off} with {seg.nbytes} B left")
+        if seg.nbytes == nbytes:
+            self.stream.pop(0)
+        else:
+            self.stream[0] = Segment(seg.base, seg.off + nbytes, seg.nbytes - nbytes)
 
     def _wait(self, name: str, pc: int, tag: int) -> None:
         dma = self.pending.pop(tag, None)
@@ -242,7 +275,8 @@ def run(preload: Sequence[int], infer: Sequence[int], blob: bytes,
                                      f"{C.IMEM_INSTRS}")
     B = _batch_size(infer)
     m = Machine(blob)
-    mix_pre = m.execute(preload, "PRELOAD", C.PRELOAD_TAGS)
+    mix_pre = m.execute(preload, "PRELOAD", C.PRELOAD_TAGS, stream_segments(preload))
+    seg_infer = stream_segments(infer)
     pre_bytes = m.ddr_bytes
     logits, hidden, per_batch = [], [], []
     mix_inf: Counter = Counter()
@@ -255,7 +289,7 @@ def run(preload: Sequence[int], infer: Sequence[int], blob: bytes,
         m.set_x(xb)
         m.written["OUT"][:] = False  # OUT must be rewritten by every batch
         before = m.ddr_bytes
-        mix_inf = m.execute(infer, "INFER", C.INFER_TAGS)
+        mix_inf = m.execute(infer, "INFER", C.INFER_TAGS, seg_infer)
         per_batch.append(m.ddr_bytes - before)
         out = m._read("INFER", len(infer) - 1, "OUT", 0, C.N2_TILES * B, "result readback")
         logits.append(layout.unpack_out(out, B))

@@ -5,17 +5,19 @@ of the agent guide. Those sections are the source of truth: never change an
 encoding, layout or rounding rule here without bumping SPEC_VERSION and telling
 the RTL and firmware owners.
 
-Open questions for the RTL owner (do not guess; see TODO(rtl) markers below):
-  TODO(rtl): Does word r of a tile feed array row r (input feature 8k+r), with
-             little-endian byte packing?            -> TILE_ROW_IS_ARRAY_ROW
-  TODO(rtl): Is rounding add-then-arithmetic-shift (round half up), with
-             clipping before ReLU?                  -> ROUND_HALF_UP, CLIP_BEFORE_RELU
-  TODO(rtl): Are WMEM 7,168 words, AMEM 1,024 words, IMEM 4,096 instructions,
-             OUT 16 words and max rows 16 final?    -> WMEM_WORDS ... MAX_ROWS
-  TODO(rtl): Is done[tag] cleared at DMA_LOAD issue and set on the DataMover
-             status for that tag?                   -> DONE_CLEARED_AT_ISSUE
-  TODO(rtl): What are f_clk and the exact meaning of the throttle register
-             (one beat per N cycles)?               -> F_CLK_HZ, THROTTLES
+Answers from the RTL (RTL/src, spec 1.1.0) to the guide's open questions:
+  - Word r of a tile feeds array row r, little-endian bytes: yes
+    (TILE_ROW_IS_ARRAY_ROW).
+  - Rounding is add-then-arithmetic-shift, clip, then ReLU: yes
+    (ROUND_HALF_UP, CLIP_BEFORE_RELU).
+  - WMEM 7,168 words, AMEM 1,024 words, IMEM 4,096 instructions, OUT 16 words,
+    max rows 16: yes, as built.
+  - done[tag] is cleared when DMA_LOAD issues and set when the stream sink has
+    written that transfer's last word. There is no DataMover: since spec 1.1.0
+    the ARM pushes the data (see "Host-pushed DMA stream" below).
+  - Throttle register N: the sink accepts one 8-byte beat per N cycles.
+  TODO(rtl): f_clk is whatever FCLK the block design closes timing at; 100 MHz
+             is assumed until Vivado says otherwise.      -> F_CLK_HZ
 """
 from __future__ import annotations
 
@@ -25,7 +27,10 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 # Versioning and paths
 # --------------------------------------------------------------------------
-SPEC_VERSION = "1.0.0"  # bump on ANY interface-contract change
+SPEC_VERSION = "1.1.0"  # bump on ANY interface-contract change
+# 1.1.0: DMA data is pushed by the ARM in DMA_LOAD issue order (AXI DMA ->
+#        AXI-Stream); ddr_off is informational for the hardware. program.h gains
+#        per-program transfer lists; tpu_regs.h and RTL/src/tpu_pkg.sv are generated.
 
 PKG_DIR = Path(__file__).resolve().parent          # ESE_6800/MNIST
 REPO_ROOT = PKG_DIR.parent                         # ESE_6800
@@ -74,7 +79,7 @@ CALIB_PERCENTILE = 99.99
 SHIFT_MIN, SHIFT_MAX = 0, 31
 INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
 
-# Rounding rule (TODO(rtl): confirm).  y = clip((acc + b + 2^(s-1)) >> s)
+# Rounding rule (confirmed by the RTL).  y = clip((acc + b + 2^(s-1)) >> s)
 ROUND_HALF_UP = True
 CLIP_BEFORE_RELU = True
 
@@ -90,7 +95,7 @@ ARRAY_DIM = 8               # 8x8 weight-stationary array
 WORD_BYTES = 8              # one 64-bit word = 8 int8 values, byte i in bits [8i+7:8i]
 TILE_WORDS = ARRAY_DIM      # a tile is 8 words (one per array row)
 TILE_BYTES = TILE_WORDS * WORD_BYTES  # 64
-TILE_ROW_IS_ARRAY_ROW = True  # TODO(rtl): word r of a tile feeds array row r
+TILE_ROW_IS_ARRAY_ROW = True  # word r of a tile feeds array row r (RTL agrees)
 
 K1_TILES = N_IN // ARRAY_DIM        # 98
 N1_TILES = N_HID // ARRAY_DIM       # 8
@@ -113,7 +118,7 @@ BIAS_DMA_BYTES = BLOB_BYTES - BLOB_BIAS1_OFF     # 320: one DMA fills BIAS1+BIAS
 BIAS_BLOCK_WORDS = ARRAY_DIM * BIAS_BYTES // WORD_BYTES  # 4 words per 8 biases
 
 # --------------------------------------------------------------------------
-# On-chip memories (word addresses).  TODO(rtl): confirm sizes are final.
+# On-chip memories (word addresses), as built in RTL/src/tpu.sv.
 # --------------------------------------------------------------------------
 WMEM_WORDS = 7168           # 56 KB
 AMEM_WORDS = 1024           # 8 KB
@@ -186,12 +191,63 @@ TAG_PRELOAD_PIN, TAG_PRELOAD_BIAS = PRELOAD_TAGS
 TAG_INFER_X = INFER_TAGS[0]            # 2
 
 # --------------------------------------------------------------------------
+# Host-pushed DMA stream (spec 1.1.0)
+# --------------------------------------------------------------------------
+# The ARM starts AXI DMA (MM2S) transfers; the PL sink holds tready low until
+# the sequencer has issued the matching DMA_LOAD. Data must therefore arrive in
+# DMA_LOAD issue order. The sink counts len64 * 8 beats per DMA_LOAD and
+# ignores TLAST, so the ARM may send one transfer per segment or one transfer
+# for a whole program's concatenated segments (compiler.stream_segments).
+STREAM_BITS = 64            # AXI-Stream tdata width = one word per beat
+DMA_QUEUE_DEPTH = 4         # DMA_LOADs that may be pending at once (programs need 2)
+
+# --------------------------------------------------------------------------
+# RTL datapath and AXI4-Lite register map (generated into RTL/src/tpu_pkg.sv
+# and artifacts/tpu_regs.h by rtlgen.py)
+# --------------------------------------------------------------------------
+DATA_BITS = 8
+PSUM_BITS = 2 * DATA_BITS + 3   # 19: a column sums eight int8 x int8 products
+ACC_BITS = 32
+
+REG_BITS = 32
+REG_ADDR_BITS = 8               # 256-byte register window
+REGS = {                        # name: byte offset
+    "CTRL": 0x00,       # W   bit 0 START (run from PC), bit 1 SOFT_RESET
+    "STATUS": 0x04,     # R   bit 0 RUNNING, 1 DONE, 2 ERROR; [27:16] current PC
+    "PC": 0x08,         # RW  PC used by the next START
+    "THROTTLE": 0x0C,   # RW  N: one stream beat per N cycles (0 and 1 = unthrottled)
+    "IMEM_ADDR": 0x10,  # RW  instruction index for IMEM writes
+    "IMEM_LO": 0x14,    # RW  low half of the instruction to write
+    "IMEM_HI": 0x18,    # W   high half; writes {HI, LO} to IMEM[IMEM_ADDR], then IMEM_ADDR += 1
+    "DISPLAY": 0x1C,    # RW  [3:0] digit driven on the display_num port
+    "CYC_TOTAL": 0x20,  # R   per-run counters, cleared by START
+    "CYC_ACTIVE": 0x24,
+    "CYC_WSTALL": 0x28,
+    "CYC_DMAWAIT": 0x2C,
+    "CYC_WLOAD": 0x30,
+    "DDR_BYTES": 0x34,
+    "ID": 0x38,         # R   TPU_ID
+    "VERSION": 0x3C,    # R   SPEC_VERSION as 0x00MMmmpp
+    "OUT": 0x80,        # R   OUT word w: low half at 0x80 + 8w, high half at 0x84 + 8w
+}
+CTRL_START_BIT, CTRL_SOFT_RESET_BIT = 0, 1
+STATUS_RUNNING_BIT, STATUS_DONE_BIT, STATUS_ERROR_BIT = 0, 1, 2
+STATUS_PC_LO = 16
+TPU_ID = 0x54505538             # "TPU8"
+
+
+def spec_version_word() -> int:
+    major, minor, patch = (int(v) for v in SPEC_VERSION.split("."))
+    return (major << 16) | (minor << 8) | patch
+
+
+# --------------------------------------------------------------------------
 # Experiment sweep
 # --------------------------------------------------------------------------
 SWEEP_P = tuple(range(0, N_TILES + 1, 100))   # 0, 100, ..., 800
 SWEEP_PREFETCH = (True, False)
 SWEEP_B = 8
-THROTTLES = (1, 2, 4, 8, 16)   # TODO(rtl): one 8-byte beat per N cycles?
+THROTTLES = (1, 2, 4, 8, 16)   # the sink accepts one 8-byte beat per N cycles
 F_CLK_HZ = 100e6               # TODO(rtl): confirm f_clk (CLI default only)
 DEMO_P, DEMO_B, DEMO_PREFETCH = N_TILES, 1, True
 DEMO_ID = "demo"
@@ -218,11 +274,14 @@ PEAK_OPS_PER_CYCLE = 2 * ARRAY_DIM * ARRAY_DIM   # 128 (MAC = 2 ops)
 OPS_PER_IMAGE = 2 * N_TILES * ARRAY_DIM * ARRAY_DIM  # 2 x 51,200 incl. padding
 BEAT_BYTES = 8                                    # one DDR beat
 
-# perfmodel.py timing assumptions (a model only; the RTL counters are the truth)
-PERF_DMA_LATENCY = 40          # cycles from DMA issue to first beat
-PERF_LOADW_CYCLES = 8          # one WMEM word per cycle into the shadow
-PERF_DRAIN_CYCLES = 2 * ARRAY_DIM  # systolic skew before ACTIVATE can read ACC
-PERF_ISSUE_CYCLES = 1          # sequencer issue cost per instruction
+# RTL timing, in cycles (RTL/src; perfmodel.py replays it exactly and pytest
+# checks the model against the Verilator counters).
+RTL_FIRST_FETCH = 2                 # START to the first instruction on the IMEM output
+RTL_LOADW_CYCLES = ARRAY_DIM        # LOAD_W reads 8 WMEM words; the loader is free again after 8
+RTL_SWAP_HOLD = ARRAY_DIM - 1       # a LOAD_W may be accepted this long after a swapping MATMUL
+RTL_DRAIN_CYCLES = 2 * ARRAY_DIM + 2  # last row fed to ACC settled (ACTIVATE and HALT wait for it)
+RTL_ACTIVATE_CYCLES = 8             # ACTIVATE takes this plus one cycle per row
+RTL_DMA_START = 1                   # DMA_LOAD issue to its first beat, when data is waiting
 
 # Figure palette: validated categorical order (light mode), fixed, never cycled
 FIG_SERIES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4",
