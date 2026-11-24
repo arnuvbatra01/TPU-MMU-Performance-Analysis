@@ -2,11 +2,12 @@
 
 Bitstream, platform and a bare-metal program for `RTL/` on the RealDigital
 Blackboard (XC7Z007S). The weights, the programs and 1,000 test images are
-compiled into the ELF. At boot it runs a self-test on those images, then
-serves the draw app (`draw/`): it waits on the UART for a 28x28 image from the
-laptop, runs it through the TPU over the DMA with the weights still pinned,
-and replies with the logits. The predicted digit goes on the seven-segment
-display through the `DISPLAY` register.
+compiled into the ELF. At boot it runs a self-test on those images, then the
+CMEM sweep (every config at every DDR throttle, printed as CSV for the
+harness, about 6 s), then serves the draw app (`draw/`): it waits on the UART
+for a 28x28 image from the laptop, runs it through the TPU over the DMA with
+the weights still pinned, and replies with the logits. The predicted digit
+goes on the seven-segment display through the `DISPLAY` register.
 
 ```sh
 # once per model: headers for the firmware (MNIST/artifacts/*.h)
@@ -80,7 +81,8 @@ Each stage prints PASS or stops with FAIL, the reason, `STATUS` and
 | [3] PRELOAD | The program halts and `DDR_BYTES` = 51,520 | Timed out in `WAIT` with `DDR_BYTES` short: the stream is not arriving (DMA config, cache flush, HP0) |
 | [4] INFER, image 0 | The 16 logits equal `golden_logits[0]`; the display shows the predicted digit | Logits differ: datapath, timing or layout problem; the program prints both sets |
 | [5] 1,000 images | Bit-exact count, TPU vs golden accuracy, cycles per run | |
-| [6] Serve | Waits for image frames from the draw app; one line per frame on the UART | Error frames, see Draw demo |
+| [6] Sweep | 19 configs x 5 throttles on all 1,000 images: one `CSV,` line each, then `DONE` | A row prints `FAIL <config> throttle <N>: <reason>` instead of CSV; the TPU is recovered and the sweep goes on |
+| [7] Serve | Reloads the demo config, then waits for image frames from the draw app; one line per frame on the UART | Error frames, see Draw demo |
 
 Demo config (`P = 800`, all weights pinned, `B = 1`). The Verilator numbers
 to compare with the board:
@@ -110,13 +112,24 @@ the rounding add, the 34-bit arithmetic shift and the clip in one cycle, 18
 logic levels. `RTL/README.md` predicted this path. Vivado also builds the 64 PE
 multipliers from LUTs unless `pe` carries `use_dsp`. That attribute halves the
 LUT count but does not fix the requantize path. Cycle counts do not depend on
-the clock; pass `--fclk 90.9e6` to the harness when converting to time.
+the clock; `config.F_CLK_HZ` is 90.909 MHz, which the harness and `analysis/`
+use to convert cycles to time.
 
 `ps7_init` sets the PL clock, so always use the one from this design's XSA
 (`run.tcl` does) and not DMA_Test's.
 
-## Next steps
+## The sweep
 
-1. The sweep: the same firmware structure, looping over `TPU_CONFIGS[]` and
-   the throttles and printing the harness's CSV lines
-   (`python -m MNIST.harness capture`).
+Every boot runs it; to record it, start the capture first:
+
+```sh
+python -m MNIST.harness capture --out analysis/data   # waits for the CSV lines, stops at DONE
+xsct board/firmware/run.tcl                           # second terminal
+python -m analysis.plot_sweep                         # figures and summary in analysis/
+```
+
+Config outer, throttle inner: each config's program is loaded and PRELOADed
+once, then only `THROTTLE` changes between its five rows. The counters in a
+row are summed over the INFER runs only (125 batches of 8, or 1,000 of 1 for
+the demo config), as `harness.predicted_ddr_bytes` expects. The throttle
+values come from `TPU_THROTTLES` in `program.h` (`config.THROTTLES`).

@@ -16,8 +16,8 @@ Answers from the RTL (RTL/src, spec 1.1.0) to the guide's open questions:
     written that transfer's last word. There is no DataMover: since spec 1.1.0
     the ARM pushes the data (see "Host-pushed DMA stream" below).
   - Throttle register N: the sink accepts one 8-byte beat per N cycles.
-  TODO(rtl): f_clk is whatever FCLK the block design closes timing at; 100 MHz
-             is assumed until Vivado says otherwise.      -> F_CLK_HZ
+  - f_clk is 90.909 MHz (1000 MHz IO PLL / 11): the block design misses
+    timing at 100 MHz in relu_child (board/README.md).  -> F_CLK_HZ
 """
 from __future__ import annotations
 
@@ -248,7 +248,7 @@ SWEEP_P = tuple(range(0, N_TILES + 1, 100))   # 0, 100, ..., 800
 SWEEP_PREFETCH = (True, False)
 SWEEP_B = 8
 THROTTLES = (1, 2, 4, 8, 16)   # the sink accepts one 8-byte beat per N cycles
-F_CLK_HZ = 100e6               # TODO(rtl): confirm f_clk (CLI default only)
+F_CLK_HZ = 1000e6 / 11         # 90.909 MHz, FCLK0 on the board (board/vivado/build.tcl, FCLK_MHZ=90)
 DEMO_P, DEMO_B, DEMO_PREFETCH = N_TILES, 1, True
 DEMO_ID = "demo"
 

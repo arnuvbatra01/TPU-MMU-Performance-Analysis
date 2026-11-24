@@ -1,7 +1,7 @@
 /*
- * TPU on the Blackboard: a self-test, then the board side of the draw app.
- * The weights, the programs and 1,000 test images (for the self-test) are
- * compiled into this ELF; the headers come from `python -m MNIST.build_all`.
+ * TPU on the Blackboard: a self-test, the CMEM sweep, then the board side of
+ * the draw app. The weights, the programs and 1,000 test images are compiled
+ * into this ELF; the headers come from `python -m MNIST.build_all`.
  *
  * Stages [1]-[5] print PASS or FAIL on the UART (115200 8N1) and stop at the
  * first failure with an E on the display, so a bad run says where it broke.
@@ -15,9 +15,12 @@
  *   [4] INFER      test image 0 goes through; its 16 logits must equal
  *                  golden_logits[0]; the predicted digit goes on the display
  *   [5] all 1,000 test images: bit-exact count, accuracy, cycles
- *   [6] serve      wait for an image frame from the laptop (draw/protocol.py),
- *                  run INFER on it with the weights still pinned from [3],
- *                  reply with the logits, show the digit; forever
+ *   [6] sweep      every config in program.h (pinned capacity P, prefetch, B)
+ *                  at every THROTTLE, on all 1,000 images: one CSV line each
+ *                  for `python -m MNIST.harness capture`, then DONE (seconds)
+ *   [7] serve      reload the demo config, then wait for image frames from
+ *                  the laptop (draw/protocol.py), run INFER on each with the
+ *                  weights pinned, reply with the logits, show the digit
  */
 #include <stdint.h>
 #include <string.h>
@@ -177,6 +180,30 @@ static int run(const tpu_xfer_t *xf, uint32_t n, uint32_t pc)
     return OK;
 }
 
+/* Write cfg's program (PRELOAD then INFER) into IMEM. */
+static int load_program(const tpu_config_t *cfg)
+{
+    wr(TPU_REG_IMEM_ADDR, 0);
+    for (uint32_t k = 0; k < cfg->len; k++) {
+        wr(TPU_REG_IMEM_LO, (uint32_t)cfg->prog[k]);
+        wr(TPU_REG_IMEM_HI, (uint32_t)(cfg->prog[k] >> 32));
+    }
+    if (rd(TPU_REG_IMEM_ADDR) != cfg->len)
+        FAILED(ERR_ACCEL, "IMEM_ADDR did not end at the program length");
+    return OK;
+}
+
+/* PRELOAD: cfg's P pinned tiles into WMEM, the biases into AMEM. */
+static int preload(const tpu_config_t *cfg)
+{
+    int e = run(cfg->preload_xfers, cfg->n_preload_xfers, 0);
+    if (e)
+        return e;
+    if (rd(TPU_REG_DDR_BYTES) != cfg->ddr_bytes_preload)
+        FAILED(ERR_ACCEL, "PRELOAD's DDR_BYTES differs from the compiler's prediction");
+    return OK;
+}
+
 /* INFER on what is in x_buf; logits[b] gets batch slot b. */
 static int infer_x_buf(const tpu_config_t *cfg, int8_t logits[][TPU_N_LOGITS])
 {
@@ -201,7 +228,98 @@ static int infer(const tpu_config_t *cfg, uint32_t first, int8_t logits[][TPU_N_
     return infer_x_buf(cfg, logits);
 }
 
-/* ---- [6] the board side of draw/protocol.py ------------------------------ */
+/* After a failed run: SOFT_RESET clears the sequencer and the units but keeps
+ * IMEM, WMEM and AMEM, so the pinned weights survive; the DMA is reset too. */
+static void recover(void)
+{
+    wr(TPU_REG_CTRL, TPU_CTRL_SOFT_RESET);
+    XAxiDma_Reset(&dma);
+    for (uint32_t t0 = now_us(); !XAxiDma_ResetIsDone(&dma) && now_us() - t0 < RUN_TIMEOUT_US;) {
+    }
+    XAxiDma_IntrDisable(&dma, XAXIDMA_IRQ_ALL_MASK, XAXIDMA_DMA_TO_DEVICE);
+}
+
+/* ---- [6] the CMEM sweep (MNIST/harness.py capture) ------------------------ */
+
+/* The harness's columns (config.CSV_COLUMNS); it skips this header line. */
+#define CSV_HEADER "CSV,cfg_id,P,prefetch,B,throttle,n_images,correct,bitexact_fail," \
+                   "cycles_total,cycles_active,cycles_wstall,cycles_dmawait,cycles_wload,ddr_bytes"
+
+/* All test images through cfg (already loaded and PRELOADed) at one throttle,
+ * B at a time; prints one CSV line with the counters summed over the INFER
+ * runs (PRELOAD is not included, as harness.predicted_ddr_bytes assumes). */
+static int sweep_row(const tpu_config_t *cfg, uint32_t throttle)
+{
+    static const uint32_t regs[6] = {TPU_REG_CYC_TOTAL, TPU_REG_CYC_ACTIVE, TPU_REG_CYC_WSTALL,
+                                     TPU_REG_CYC_DMAWAIT, TPU_REG_CYC_WLOAD, TPU_REG_DDR_BYTES};
+    uint32_t sum[6] = {0}, n = 0, correct = 0, bad = 0;
+    int8_t logits[TPU_INPUT_B][TPU_N_LOGITS];
+
+    wr(TPU_REG_THROTTLE, throttle);
+    for (uint32_t i = 0; i + cfg->B <= TPU_N_INPUT_IMAGES; i += cfg->B) {
+        int e = infer(cfg, i, logits);
+        if (e)
+            return e;
+        for (int k = 0; k < 6; k++)
+            sum[k] += rd(regs[k]);
+        for (uint32_t b = 0; b < cfg->B; b++) {
+            uint32_t img = i + b;
+            bad += memcmp(logits[b], golden_logits[img], TPU_N_LOGITS) != 0;
+            correct += (uint32_t)argmax(logits[b]) == labels[img];
+        }
+        n += cfg->B;
+    }
+    xil_printf("CSV,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\r\n", cfg->id, cfg->P,
+               cfg->prefetch, cfg->B, throttle, n, correct, bad,
+               sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]);
+    return OK;
+}
+
+/* Every config x every throttle. Config outer: the program and PRELOAD stay
+ * in place while only the THROTTLE register changes, as the experiment
+ * intends. A failed row is reported (not as CSV), the TPU is recovered and
+ * the config is reloaded, and the sweep goes on; DONE always ends it. */
+static void sweep(void)
+{
+    uint32_t rows = 0, failed = 0, t0 = now_us();
+
+    xil_printf("[6] sweep: %d configs x %d throttles, %d images each\r\n",
+               TPU_N_CONFIGS, TPU_N_THROTTLES, TPU_N_INPUT_IMAGES);
+    xil_printf(CSV_HEADER "\r\n");
+    for (uint32_t c = 0; c < TPU_N_CONFIGS; c++) {
+        const tpu_config_t *cfg = &TPU_CONFIGS[c];
+        int loaded = 0;
+        for (uint32_t t = 0; t < TPU_N_THROTTLES; t++) {
+            int e = OK;
+            if (cfg->B > TPU_INPUT_B) {
+                why = "B is larger than the x_buf batch in inputs.h";
+                e = ERR_ACCEL;
+            } else if (!loaded) {
+                wr(TPU_REG_THROTTLE, 1);
+                e = load_program(cfg);
+                if (e == OK)
+                    e = preload(cfg);
+                loaded = e == OK;
+            }
+            if (e == OK)
+                e = sweep_row(cfg, TPU_THROTTLES[t]);
+            if (e == OK) {
+                rows++;
+                continue;
+            }
+            xil_printf("    FAIL %s throttle %d: %s\r\n", cfg->id, TPU_THROTTLES[t], why);
+            print_status();
+            recover();
+            loaded = 0;          /* reload and PRELOAD again before the next row */
+            failed++;
+        }
+    }
+    wr(TPU_REG_THROTTLE, 1);
+    xil_printf("    sweep: %d rows, %d failed, %d ms\r\n", rows, failed, (now_us() - t0) / 1000u);
+    xil_printf("DONE\r\n");
+}
+
+/* ---- [7] the board side of draw/protocol.py ------------------------------ */
 
 static void uart_put(uint8_t b) { XUartPs_SendByte(UART_BASE, b); }
 
@@ -271,23 +389,12 @@ static void send_error(int code)
     uart_put((uint8_t)code);
 }
 
-/* After a failed run: SOFT_RESET clears the sequencer and the units but keeps
- * IMEM, WMEM and AMEM, so the pinned weights survive; the DMA is reset too. */
-static void recover(void)
-{
-    wr(TPU_REG_CTRL, TPU_CTRL_SOFT_RESET);
-    XAxiDma_Reset(&dma);
-    for (uint32_t t0 = now_us(); !XAxiDma_ResetIsDone(&dma) && now_us() - t0 < RUN_TIMEOUT_US;) {
-    }
-    XAxiDma_IntrDisable(&dma, XAXIDMA_IRQ_ALL_MASK, XAXIDMA_DMA_TO_DEVICE);
-}
-
 static void serve(const tpu_config_t *cfg)
 {
     static uint8_t img[N_IN];
     int8_t logits[TPU_INPUT_B][TPU_N_LOGITS];
 
-    xil_printf("[6] serving the draw app on this UART: waiting for image frames\r\n");
+    xil_printf("[7] serving the draw app on this UART: waiting for image frames\r\n");
     xil_printf("    close this terminal, then: python -m draw.draw_app --board\r\n");
     for (uint32_t n = 1;; n++) {
         int e = recv_image(img);
@@ -350,21 +457,14 @@ int main(void)
     /* [2] Program into IMEM. IMEM_ADDR counts up once per instruction. */
     xil_printf("[2] IMEM       ");
     wr(TPU_REG_THROTTLE, 1);
-    wr(TPU_REG_IMEM_ADDR, 0);
-    for (uint32_t k = 0; k < cfg->len; k++) {
-        wr(TPU_REG_IMEM_LO, (uint32_t)cfg->prog[k]);
-        wr(TPU_REG_IMEM_HI, (uint32_t)(cfg->prog[k] >> 32));
-    }
-    if (rd(TPU_REG_IMEM_ADDR) != cfg->len)
-        fail("2", "IMEM_ADDR did not end at the program length");
+    if (load_program(cfg))
+        fail("2", why);
     xil_printf("%d instructions (PRELOAD at 0, INFER at %d)  PASS\r\n", cfg->len, cfg->pc_infer);
 
     /* [3] PRELOAD: all 800 weight tiles and both bias blocks into WMEM/AMEM. */
     xil_printf("[3] PRELOAD    ");
-    if (run(cfg->preload_xfers, cfg->n_preload_xfers, 0))
+    if (preload(cfg))
         fail("3", why);
-    if (rd(TPU_REG_DDR_BYTES) != cfg->ddr_bytes_preload)
-        fail("3", "DDR_BYTES differs from the compiler's prediction");
     xil_printf("%d bytes taken  PASS\r\n", rd(TPU_REG_DDR_BYTES));
     print_counters();
 
@@ -413,7 +513,12 @@ int main(void)
     xil_printf("    cycles per run %d .. %d, %d ms for all runs (incl. ARM copies)\r\n",
                cyc_min, cyc_max, ms);
 
-    /* [6] The draw app. It also runs after a [5] FAIL: the app shows whether
-     * each answer is bit-exact. */
+    /* [6] and [7] also run after a [5] FAIL: the CSV and the app both show
+     * whether each answer is bit-exact. */
+    sweep();
+
+    /* The sweep leaves its last config in IMEM: put the demo config back. */
+    if (load_program(cfg) || preload(cfg))
+        fail("7", why);
     serve(cfg);
 }

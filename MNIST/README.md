@@ -29,8 +29,8 @@ pip install -r MNIST/requirements.txt
 | `python -m MNIST.rtlsim --config all` | Run the RTL in Verilator against golden for every config |
 | `python -m MNIST.rtlgen` | Regenerate `RTL/src/tpu_pkg.sv` after changing `config.py` |
 | `python -m draw.draw_app` | The drawing demo; see `draw/README.md` |
-| `python -m MNIST.harness capture --port /dev/ttyUSB0` | Record the board sweep to `results/results.csv` |
-| `python -m MNIST.harness figures --csv MNIST/results/results.csv --fclk 100e6` | The four report figures |
+| `python -m MNIST.harness capture` | Record the board sweep to `results/results.csv` |
+| `python -m MNIST.harness figures --csv MNIST/results/results.csv` | The four report figures |
 
 ## Current numbers (SPEC_VERSION 1.1.0, seed 6800)
 

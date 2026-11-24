@@ -129,6 +129,11 @@ def write_program_h(path: Path, compiled: list[tuple[C.SweepConfig, compiler.Com
                      for k in ("stream_preload", "stream_infer"))
     s += (f"#define TPU_N_CONFIGS {len(compiled)}\n#define TPU_IMEM_INSTRS {C.IMEM_INSTRS}\n"
           f"#define TPU_S1 {q.s1}\n#define TPU_S2 {q.s2}\n\n"
+          "/* THROTTLE register values the sweep runs every config at: the sink\n"
+          " * accepts one 8-byte beat per N cycles (1 = unthrottled). */\n"
+          f"#define TPU_N_THROTTLES {len(C.THROTTLES)}\n"
+          "const uint32_t TPU_THROTTLES[TPU_N_THROTTLES] = {"
+          + ", ".join(str(t) for t in C.THROTTLES) + "};\n\n"
           "/* DMA data is pushed by the ARM (AXI DMA, MM2S) in the order the program's\n"
           " * DMA_LOADs issue. For one run of a program, send its transfers in order:\n"
           " * `bytes` bytes starting `off` bytes into W_BLOB (base 0) or into the\n"

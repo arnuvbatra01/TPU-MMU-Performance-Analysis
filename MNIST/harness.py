@@ -3,7 +3,7 @@
   python -m MNIST.harness configs
   python -m MNIST.harness capture --port /dev/ttyUSB1 [--baud 115200]
   python -m MNIST.harness fake                     # perfmodel CSV, before the board works
-  python -m MNIST.harness figures [--csv results/results.csv] [--fclk 100e6] [--throttle 4]
+  python -m MNIST.harness figures [--csv results/results.csv] [--fclk 90.909e6] [--throttle 4]
 
 Board output: lines starting with "CSV," (columns = config.CSV_COLUMNS, no
 header needed) until a line "DONE". Everything else is kept in the raw log.
