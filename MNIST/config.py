@@ -260,7 +260,7 @@ N_GOLDEN_IMAGES = 64           # golden_vectors.npz / sim acceptance test
 # --------------------------------------------------------------------------
 # Harness / UART
 # --------------------------------------------------------------------------
-DEFAULT_PORT = "/dev/ttyUSB0"
+DEFAULT_PORT = "/dev/ttyUSB1"   # Blackboard USB: ttyUSB0 is the JTAG half, ttyUSB1 the UART
 DEFAULT_BAUD = 115_200
 CSV_PREFIX = "CSV,"
 CSV_DONE = "DONE"

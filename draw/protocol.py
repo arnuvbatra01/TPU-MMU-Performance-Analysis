@@ -10,6 +10,10 @@ rescans from the byte after its header.
 
 Fake board for development without hardware (answers with golden.py):
   python -m draw.protocol fake-board        # prints the pty path to connect to
+
+Check the real board (or the fake one) without the window: send MNIST test
+images the firmware does not hold and compare every reply with golden.py:
+  python -m draw.protocol check-board [--port /dev/ttyUSB1] [-n 100]
 """
 from __future__ import annotations
 
@@ -327,12 +331,58 @@ class FakeBoard:
                 os.write(self.master, reply)
 
 
+def check_board(port: str = C.DEFAULT_PORT, baud: int = C.DEFAULT_BAUD, n: int = 100,
+                first: int = C.N_INPUT_IMAGES) -> bool:
+    """Classify MNIST test images first .. first+n-1 on the board; True if every
+    reply is bit-exact with golden.py. The default `first` skips the 1,000
+    images compiled into the firmware, so every image really comes over the link."""
+    from MNIST import data, golden
+
+    q = golden.QModel.load()
+    px, y = data.load_mnist(train=False)
+    x = data.to_hw(px[first:first + n])
+    ref = golden.mlp(x, q)[3]
+    exact = correct = 0
+    cycles, rtt = [], []
+    with BoardLink(port, baud) as link:
+        for i in range(len(x)):
+            t = time.monotonic()
+            r = link.classify(x[i])
+            rtt.append(time.monotonic() - t)
+            want = tuple(int(v) for v in ref[i])
+            if r.logits == want:
+                exact += 1
+            elif exact == i:
+                print(f"image {first + i}: NOT bit-exact\n  board  {r.logits}\n  golden {want}")
+            correct += r.digit == int(y[first + i])
+            cycles.append(r.cycles)
+    m = len(x)
+    print(f"{m} images {first}..{first + m - 1} over {port}: bit-exact {exact}/{m}, "
+          f"board accuracy {100 * correct / m:.1f} %, cycles {min(cycles)}..{max(cycles)}, "
+          f"round trip {1e3 * np.median(rtt):.0f} ms median, {1e3 * max(rtt):.0f} ms max")
+    return exact == m
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("fake-board", help="serve golden.py answers on a pseudo-terminal")
+    ck = sub.add_parser("check-board", help="send MNIST test images, compare the replies "
+                                            "with golden.py")
+    ck.add_argument("--port", default=C.DEFAULT_PORT)
+    ck.add_argument("--baud", type=int, default=C.DEFAULT_BAUD)
+    ck.add_argument("-n", type=int, default=100, help="number of images (default 100)")
+    ck.add_argument("--first", type=int, default=C.N_INPUT_IMAGES,
+                    help="first test image (default %(default)s: the first one the "
+                         "firmware does not hold)")
     a = ap.parse_args(argv)
+    if a.cmd == "check-board":
+        try:
+            ok = check_board(a.port, a.baud, a.n, a.first)
+        except (BoardError, BoardTimeout) as e:
+            raise SystemExit(f"{type(e).__name__}: {e}") from None
+        raise SystemExit(0 if ok else 1)
     if a.cmd == "fake-board":
         with FakeBoard() as fb:
             print(f"fake board on {fb.port}  (python -m draw.draw_app --port {fb.port})",

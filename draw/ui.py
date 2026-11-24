@@ -8,9 +8,14 @@ Two backends take the same calls:
             on machines where the window cannot be captured
 Shapes are drawn by Pillow at 3x and downsampled, because Tk canvas shapes are
 not antialiased on X11. No tkinter import at module level.
+
+Every coordinate below is a logical pixel. ZOOM scales the whole window
+(set_zoom): the scenes multiply positions and font sizes, and shapes are drawn
+at the zoomed size, so nothing is blown up from a small bitmap.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -44,6 +49,8 @@ ENTRY_PORT = (82, 496, 178, 28)
 ENTRY_BAUD = (312, 496, 88, 28)
 STATUS_X = 426
 SEVENSEG = (40, 68, 7)                   # digit w, h, segment thickness
+SEG_PAD = 10                             # glow margin around the seven-segment digit
+KEYCAP_W = 62
 HITS = {"clear": BTN_CLEAR, "predict": BTN_PREDICT,
         "mode_offline": SEG_OFFLINE, "mode_board": SEG_BOARD}
 
@@ -72,7 +79,55 @@ class UiState:
     hover_row: int | None = None
 
 
+# ---- zoom ------------------------------------------------------------------
+ZOOM = 1.0
+ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.75, 4.0, 0.25
+_MAX_SUPERSAMPLED_PX = 30e6          # caps the memory of one supersampled bitmap
+
+
+def z(v: float) -> int:
+    """Logical pixels -> window pixels at the current zoom."""
+    return int(round(v * ZOOM))
+
+
+def set_zoom(zoom: float) -> float:
+    """Snap to a ZOOM_STEP inside [ZOOM_MIN, ZOOM_MAX], set it, drop every
+    cached bitmap; returns the zoom that was set."""
+    global ZOOM
+    ZOOM = min(ZOOM_MAX, max(ZOOM_MIN, round(zoom / ZOOM_STEP) * ZOOM_STEP))
+    for f in (chrome, button, segmented, entry_box, keycap, swatch, icon, sevenseg, chart):
+        f.cache_clear()
+    _zoomed_cache.clear()
+    return ZOOM
+
+
+def fit_zoom(screen_w: int, screen_h: int) -> float:
+    """The largest zoom step at which the window takes at most 80 % of the
+    screen's width and 75 % of its height (never below 1)."""
+    fit = min(0.8 * screen_w / W, 0.75 * screen_h / H)
+    return max(1.0, min(ZOOM_MAX, math.floor(fit / ZOOM_STEP) * ZOOM_STEP))
+
+
+_zoomed_cache: dict = {}
+
+
+def zoomed(img: Image.Image | None) -> Image.Image | None:
+    """A bitmap made at zoom 1 (the model-input preview), resized to the zoom
+    with NEAREST so its pixels stay square. Returns the same object while
+    `img` and the zoom stay the same (TkScene reuses its photo then)."""
+    if img is None or ZOOM == 1.0:
+        return img
+    got = _zoomed_cache.get(id(img))
+    if got is None or got[0] is not img:
+        _zoomed_cache.clear()
+        got = _zoomed_cache[id(img)] = (img, img.resize((z(img.width), z(img.height)),
+                                                        Image.NEAREST))
+    return got[1]
+
+
 def hit(x: float, y: float) -> str | None:
+    """Button under window pixel (x, y)."""
+    x, y = x / ZOOM, y / ZOOM
     for name, (rx, ry, rw, rh) in HITS.items():
         if rx <= x < rx + rw and ry <= y < ry + rh:
             return name
@@ -80,6 +135,8 @@ def hit(x: float, y: float) -> str | None:
 
 
 def chart_row(x: float, y: float) -> int | None:
+    """Logit row under window pixel (x, y)."""
+    x, y = x / ZOOM, y / ZOOM
     cx, cy, cw, ch = CHART
     if cx <= x < cx + cw and cy <= y < cy + ch:
         return int((y - cy) // ROW_H)
@@ -88,15 +145,23 @@ def chart_row(x: float, y: float) -> int | None:
 
 # ---- Pillow shape renderers (cached; all return RGBA) ----------------------
 def _aa(w: int, h: int, draw_fn) -> Image.Image:
-    big = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
-    draw_fn(ImageDraw.Draw(big), SS)
-    return big.resize((w, h), Image.LANCZOS)
+    """Run draw_fn(draw, s) on a supersampled canvas, where s maps logical
+    pixels to its pixels, and downsample to the zoomed size."""
+    ss = SS
+    while ss > 1 and (w * ZOOM * ss) * (h * ZOOM * ss) > _MAX_SUPERSAMPLED_PX:
+        ss -= 1                            # the full-window chrome at big zooms
+    s = ss * ZOOM
+    big = Image.new("RGBA", (max(1, round(w * s)), max(1, round(h * s))), (0, 0, 0, 0))
+    draw_fn(ImageDraw.Draw(big), s)
+    return big.resize((max(1, z(w)), max(1, z(h))), Image.LANCZOS)
 
 
-def _rr(d: ImageDraw.ImageDraw, s: int, box, r: float, fill=None, outline=None, width: int = 1):
+def _rr(d: ImageDraw.ImageDraw, s: float, box, r: float, fill=None, outline=None,
+        width: int = 1):
     x, y, w, h = box
-    d.rounded_rectangle([x * s, y * s, (x + w) * s - 1, (y + h) * s - 1], radius=r * s,
-                        fill=fill, outline=outline, width=width * s if outline else 0)
+    d.rounded_rectangle([x * s, y * s, (x + w) * s - 1, (y + h) * s - 1], radius=round(r * s),
+                        fill=fill, outline=outline,
+                        width=max(1, round(width * s)) if outline else 0)
 
 
 @lru_cache(maxsize=None)
@@ -112,7 +177,7 @@ def chrome() -> Image.Image:
             _rr(d, s, (x - 3, y - 3, size + 6, size + 6), 6, fill="#000000", outline=C.UI_AXIS)
         bx, by, bw, _ = CARD_B
         d.line([(bx + 20) * s, (by + 232) * s, (bx + bw - 20) * s, (by + 232) * s],
-               fill=C.UI_HAIRLINE, width=s)
+               fill=C.UI_HAIRLINE, width=max(1, round(s)))
     return _aa(W, H, draw).convert("RGB")
 
 
@@ -196,7 +261,7 @@ def _segment_polys(w: float, h: float, t: float, gap: float = 1.0) -> dict:
 
 
 @lru_cache(maxsize=None)
-def sevenseg(char: str | None, pad: int = 10) -> Image.Image:
+def sevenseg(char: str | None, pad: int = SEG_PAD) -> Image.Image:
     """Seven-segment digit in the board colour, with a soft glow on lit segments."""
     w, h, t = SEVENSEG
     lit = SEGMENTS.get(char or "", "")
@@ -211,7 +276,7 @@ def sevenseg(char: str | None, pad: int = 10) -> Image.Image:
     out = layer([n for n in polys if n not in lit], "#33261f")     # unlit: dim board hue
     if lit:
         on = layer(lit, "#ff7a3d")
-        glow = on.filter(ImageFilter.GaussianBlur(5))
+        glow = on.filter(ImageFilter.GaussianBlur(5 * ZOOM))
         glow.putalpha(glow.getchannel("A").point(lambda a: a * 0.55))
         out = Image.alpha_composite(Image.alpha_composite(out, glow), on)
     return out
@@ -231,7 +296,7 @@ def chart(golden: tuple | None, board: tuple | None, pred: int | None,
         box = [lo * s, y0 * s, hi * s, y1 * s]
         if hi - lo < 1:
             return
-        d.rounded_rectangle(box, radius=r * s, fill=color)
+        d.rounded_rectangle(box, radius=round(r * s), fill=color)
         # square off the end that sits on the zero baseline
         if v >= 0:
             d.rectangle([lo * s, y0 * s, min(hi, lo + r) * s, y1 * s], fill=color)
@@ -242,7 +307,7 @@ def chart(golden: tuple | None, board: tuple | None, pred: int | None,
         for row, fill in ((pred, C.UI_RAISED), (hover, C.UI_HAIRLINE)):
             if row is not None:
                 _rr(d, s, (0, row * ROW_H, cw, ROW_H), 5, fill=fill)
-        d.line([BAR_ZERO * s, 0, BAR_ZERO * s, ch * s], fill=C.UI_AXIS, width=s)
+        d.line([BAR_ZERO * s, 0, BAR_ZERO * s, ch * s], fill=C.UI_AXIS, width=max(1, round(s)))
         for c in range(C.N_CLASSES):
             cy = c * ROW_H + ROW_H / 2
             if golden is not None and board is not None:
@@ -259,18 +324,19 @@ class PilScene:
     _ANCHOR = {"nw": "la", "n": "ma", "ne": "ra", "w": "lm", "center": "mm", "e": "rm"}
 
     def __init__(self) -> None:
-        self.img = Image.new("RGB", (W, H), C.UI_PLANE)
+        self.img = Image.new("RGB", (z(W), z(H)), C.UI_PLANE)
         self.draw = ImageDraw.Draw(self.img)
 
     def image(self, key: str, x: int, y: int, img: Image.Image | None) -> None:
         if img is not None:
-            self.img.paste(img, (x, y), img if img.mode == "RGBA" else None)
+            self.img.paste(img, (z(x), z(y)), img if img.mode == "RGBA" else None)
 
     def text(self, key: str, x: int, y: int, s: str, size: int = 13, color: str = C.UI_TEXT,
              anchor: str = "nw", bold: bool = False, mono: bool = False) -> None:
-        font = ImageFont.load_default(size)
-        self.draw.text((x, y), s, font=font, fill=color, anchor=self._ANCHOR[anchor],
-                       stroke_width=1 if bold and size >= 18 else 0, stroke_fill=color)
+        font = ImageFont.load_default(z(size))
+        self.draw.text((z(x), z(y)), s, font=font, fill=color, anchor=self._ANCHOR[anchor],
+                       stroke_width=max(1, z(1)) if bold and size >= 18 else 0,
+                       stroke_fill=color)
 
 
 class TkScene:
@@ -303,6 +369,7 @@ class TkScene:
             if item:
                 self.canvas.itemconfigure(item, state="hidden")
             return
+        x, y = z(x), z(y)
         if item:
             self.canvas.coords(item, x, y)
         if key in self._imgs and self._imgs[key][0] is img:
@@ -318,7 +385,8 @@ class TkScene:
     def text(self, key: str, x: int, y: int, s: str, size: int = 13, color: str = C.UI_TEXT,
              anchor: str = "nw", bold: bool = False, mono: bool = False) -> None:
         item = self._items.get(key)
-        font = self.font(size, bold, mono)
+        font = self.font(z(size), bold, mono)
+        x, y = z(x), z(y)
         if item:
             self.canvas.coords(item, x, y)
             self.canvas.itemconfigure(item, text=s, fill=color, font=font, anchor=anchor)
@@ -379,7 +447,7 @@ def paint(scene, st: UiState) -> None:
     # card B: model input and keys
     bx, by, bw, _ = CARD_B
     scene.text("b_label", bx + 20, by + 12, "MODEL INPUT", 11, M, bold=True)
-    scene.image("preview", *PREVIEW_XY, st.preview)
+    scene.image("preview", *PREVIEW_XY, zoomed(st.preview))
     scene.text("b_empty", PREVIEW_XY[0] + 70, PREVIEW_XY[1] + 70,
                "" if st.preview is not None else "28 x 28", 12, M, "center")
     for i, (name, val) in enumerate((("Ink box", st.ink_box), ("Shift x, y", st.com_shift))):
@@ -388,12 +456,13 @@ def paint(scene, st: UiState) -> None:
         scene.text(f"b_v{i}", bx + bw - 20, y, val or "-", 11, T2, "ne", mono=True)
     scene.text("k_label", bx + 20, by + 246, "KEYS", 11, M, bold=True)
     for i, (cap, what) in enumerate((("0-9", "Save sample"), ("Esc", "Clear"),
-                                     ("Enter", "Predict"))):
-        y = by + 268 + 28 * i
-        scene.image(f"cap{i}", bx + 20, y, keycap(46))
-        scene.text(f"cap{i}_t", bx + 43, y + 10, cap, 11, T2, "center", mono=True)
-        scene.text(f"cap{i}_w", bx + 76, y + 10, what, 11, T2, "w")
-    scene.text("samples", bx + 20, by + 360,
+                                     ("Enter", "Predict"), ("Ctrl +/-", "Zoom"))):
+        y = by + 266 + 24 * i
+        scene.image(f"cap{i}", bx + 20, y, keycap(KEYCAP_W))
+        scene.text(f"cap{i}_t", bx + 20 + KEYCAP_W // 2, y + 10, cap, 11, T2, "center",
+                   mono=True)
+        scene.text(f"cap{i}_w", bx + 30 + KEYCAP_W, y + 10, what, 11, T2, "w")
+    scene.text("samples", bx + 20, by + 364,
                f"{st.n_samples} sample{'s' if st.n_samples != 1 else ''} saved", 11, M)
 
     # card C: digits
@@ -406,8 +475,8 @@ def paint(scene, st: UiState) -> None:
     tx, ty, tw, _ = TILE_B
     scene.image("b_sw", tx + 12, ty + 12, swatch(C.UI_BOARD))
     scene.text("t_label", tx + 28, ty + 9, "Board display", 12, T2)
-    seg = sevenseg(st.board_char)
-    scene.image("b_seg", tx + (tw - seg.width) // 2, ty + 18, seg)
+    scene.image("b_seg", tx + (tw - SEVENSEG[0] - 2 * SEG_PAD) // 2, ty + 18,
+                sevenseg(st.board_char))
 
     # verdict
     ic, head = VERDICTS[st.verdict]
@@ -458,7 +527,9 @@ def screenshot(st: UiState, drawing: Image.Image | None = None, port: str = C.DE
     scene = PilScene()
     paint(scene, st)
     if drawing is not None:
-        scene.img.paste(drawing.convert("RGB"), CANVAS_XY)
+        side = z(C.CANVAS_SIZE)
+        scene.img.paste(drawing.convert("RGB").resize((side, side), Image.LANCZOS),
+                        (z(CANVAS_XY[0]), z(CANVAS_XY[1])))
     else:
         scene.text("hint", CANVAS_XY[0] + 140, CANVAS_XY[1] + 140, "Draw a digit here", 14,
                    C.UI_MUTED, "center")

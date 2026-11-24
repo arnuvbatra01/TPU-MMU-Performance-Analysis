@@ -1,11 +1,11 @@
 /*
- * TPU bring-up on the Blackboard. Everything runs on the ARM: the weights, the
- * test images and the programs are compiled into this ELF (the headers come
- * from `python -m MNIST.build_all`), and nothing is sent from the PC.
+ * TPU on the Blackboard: a self-test, then the board side of the draw app.
+ * The weights, the programs and 1,000 test images (for the self-test) are
+ * compiled into this ELF; the headers come from `python -m MNIST.build_all`.
  *
- * Each stage prints PASS or FAIL on the UART (115200 8N1) and stops at the
- * first failure with an E on the display, so a bad first run says where it
- * broke:
+ * Stages [1]-[5] print PASS or FAIL on the UART (115200 8N1) and stop at the
+ * first failure with an E on the display, so a bad run says where it broke.
+ * They take well under a second.
  *
  *   [1] AXI4-Lite  ID and VERSION read back; DISPLAY = 8 lights every segment
  *   [2] IMEM       the demo program (P = 800 pinned tiles, B = 1) is written
@@ -15,18 +15,20 @@
  *   [4] INFER      test image 0 goes through; its 16 logits must equal
  *                  golden_logits[0]; the predicted digit goes on the display
  *   [5] all 1,000 test images: bit-exact count, accuracy, cycles
- *   [6] slideshow  one image every SLIDE_SECONDS, prediction on the display
+ *   [6] serve      wait for an image frame from the laptop (draw/protocol.py),
+ *                  run INFER on it with the weights still pinned from [3],
+ *                  reply with the logits, show the digit; forever
  */
 #include <stdint.h>
 #include <string.h>
 
-#include "sleep.h"
 #include "xaxidma.h"
 #include "xil_cache.h"
 #include "xil_io.h"
 #include "xil_printf.h"
 #include "xparameters.h"
 #include "xtime_l.h"
+#include "xuartps_hw.h"
 
 #include "inputs.h"
 #include "program.h"
@@ -45,15 +47,28 @@
 #define DMA_LOOKUP XPAR_AXI_DMA_0_BASEADDR
 #endif
 
+/* The frames share the UART with the prints (ps7_uart_1, the BSP's stdout):
+ * the laptop resyncs on the header, so the prints cannot break the link. */
+#define UART_BASE      STDOUT_BASEADDRESS
+
 #define N_IN           784
 #define IMAGE_WORDS    (N_IN / 8)    /* 98 64-bit words per image */
 #define N_CLASSES      10
 #define RUN_TIMEOUT_US 200000u       /* one run takes well under 1 ms */
-#define SLIDE_SECONDS  2
+#define BYTE_TIMEOUT_US 250000u      /* a frame arrives in ~70 ms; a gap this long cuts it short */
+
+/* Serial protocol (draw/protocol.py, MNIST/config.py). */
+#define HDR0 0xA5
+#define HDR1 0x5A
+#define RESULT_PAYLOAD (1 + TPU_N_LOGITS + 4)   /* digit, 16 int8 logits, u32 cycles */
+
+/* Error codes: run() returns these, and [6] sends them (config.BOARD_ERRORS). */
+enum { OK = 0, ERR_CHECKSUM = 1, ERR_FRAME = 2, ERR_TIMEOUT = 3, ERR_ACCEL = 4 };
 
 static XAxiDma dma;
 static uint8_t stream_buf[TPU_MAX_STREAM_BYTES] __attribute__((aligned(64)));
 static uint8_t x_buf[TPU_INPUT_BATCH_BYTES] __attribute__((aligned(64)));
+static const char *why;              /* reason for run()'s last nonzero return */
 
 static inline void wr(uint32_t off, uint32_t v) { Xil_Out32(TPU_BASEADDR + off, v); }
 static inline uint32_t rd(uint32_t off) { return Xil_In32(TPU_BASEADDR + off); }
@@ -65,13 +80,18 @@ static uint32_t now_us(void)
     return (uint32_t)(t / (COUNTS_PER_SECOND / 1000000u));
 }
 
-static void fail(const char *stage, const char *why)
+static void print_status(void)
 {
     uint32_t st = rd(TPU_REG_STATUS);
-    xil_printf("FAIL\r\n\r\n[%s] FAIL: %s\r\n", stage, why);
     xil_printf("    STATUS=0x%08x (running %d, done %d, error %d, pc %d)  DDR_BYTES=%d\r\n",
                st, !!(st & TPU_STATUS_RUNNING), !!(st & TPU_STATUS_DONE),
                !!(st & TPU_STATUS_ERROR), TPU_STATUS_PC(st), rd(TPU_REG_DDR_BYTES));
+}
+
+static void fail(const char *stage, const char *reason)
+{
+    xil_printf("FAIL\r\n\r\n[%s] FAIL: %s\r\n", stage, reason);
+    print_status();
     wr(TPU_REG_DISPLAY, 0xE);
     for (;;) {
     }
@@ -118,10 +138,13 @@ static void pack_x(uint32_t first, uint32_t B)
     }
 }
 
+#define FAILED(code, reason) do { why = (reason); return (code); } while (0)
+
 /* One program run, as RTL/README.md describes it: copy the program's
  * transfers back to back into one buffer, start ONE DMA transfer, then START
- * at pc and wait for DONE and for the DMA to drain. Returns NULL on success. */
-static const char *run(const tpu_xfer_t *xf, uint32_t n, uint32_t pc)
+ * at pc and wait for DONE and for the DMA to drain. Returns OK, or
+ * ERR_TIMEOUT / ERR_ACCEL with the reason in `why`. */
+static int run(const tpu_xfer_t *xf, uint32_t n, uint32_t pc)
 {
     uint32_t len = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -132,35 +155,34 @@ static const char *run(const tpu_xfer_t *xf, uint32_t n, uint32_t pc)
     Xil_DCacheFlushRange((UINTPTR)stream_buf, len);
 
     if (XAxiDma_SimpleTransfer(&dma, (UINTPTR)stream_buf, len, XAXIDMA_DMA_TO_DEVICE) != XST_SUCCESS)
-        return "XAxiDma_SimpleTransfer refused the transfer (DMA still busy?)";
+        FAILED(ERR_ACCEL, "XAxiDma_SimpleTransfer refused the transfer (DMA still busy?)");
     wr(TPU_REG_PC, pc);
     wr(TPU_REG_CTRL, TPU_CTRL_START);
 
     uint32_t t0 = now_us();
     while (!(rd(TPU_REG_STATUS) & TPU_STATUS_DONE))
         if (now_us() - t0 > RUN_TIMEOUT_US)
-            return "timed out waiting for STATUS.DONE (stuck in WAIT = stream data not arriving)";
+            FAILED(ERR_TIMEOUT, "timed out waiting for STATUS.DONE (stuck in WAIT = stream data not arriving)");
     if (rd(TPU_REG_STATUS) & TPU_STATUS_ERROR)
-        return "STATUS.ERROR: the sequencer stopped on an unknown opcode";
+        FAILED(ERR_ACCEL, "STATUS.ERROR: the sequencer stopped on an unknown opcode");
 
     t0 = now_us();
     while (XAxiDma_Busy(&dma, XAXIDMA_DMA_TO_DEVICE))
         if (now_us() - t0 > RUN_TIMEOUT_US)
-            return "the program halted but the DMA still holds data the TPU never took";
+            FAILED(ERR_TIMEOUT, "the program halted but the DMA still holds data the TPU never took");
 
     /* START clears DDR_BYTES, so this also catches reading a stale DONE. */
     if (rd(TPU_REG_DDR_BYTES) != len)
-        return "DDR_BYTES differs from the number of bytes sent";
-    return NULL;
+        FAILED(ERR_ACCEL, "DDR_BYTES differs from the number of bytes sent");
+    return OK;
 }
 
-/* INFER on images first .. first+B-1; logits[b] gets image first+b. */
-static const char *infer(const tpu_config_t *cfg, uint32_t first, int8_t logits[][TPU_N_LOGITS])
+/* INFER on what is in x_buf; logits[b] gets batch slot b. */
+static int infer_x_buf(const tpu_config_t *cfg, int8_t logits[][TPU_N_LOGITS])
 {
-    pack_x(first, cfg->B);
-    const char *err = run(cfg->infer_xfers, cfg->n_infer_xfers, cfg->pc_infer);
-    if (err)
-        return err;
+    int e = run(cfg->infer_xfers, cfg->n_infer_xfers, cfg->pc_infer);
+    if (e)
+        return e;
     for (uint32_t w = 0; w < 2 * cfg->B; w++) {
         uint32_t lo = rd(TPU_REG_OUT_LO(w)), hi = rd(TPU_REG_OUT_HI(w));
         uint32_t n = w / cfg->B, b = w % cfg->B;   /* word n*B + b = logits[b][8n .. 8n+7] */
@@ -169,18 +191,142 @@ static const char *infer(const tpu_config_t *cfg, uint32_t first, int8_t logits[
             logits[b][8 * n + 4 + c] = (int8_t)(hi >> (8 * c));
         }
     }
-    return NULL;
+    return OK;
+}
+
+/* INFER on test images first .. first+B-1 from inputs.h. */
+static int infer(const tpu_config_t *cfg, uint32_t first, int8_t logits[][TPU_N_LOGITS])
+{
+    pack_x(first, cfg->B);
+    return infer_x_buf(cfg, logits);
+}
+
+/* ---- [6] the board side of draw/protocol.py ------------------------------ */
+
+static void uart_put(uint8_t b) { XUartPs_SendByte(UART_BASE, b); }
+
+/* Next byte from the UART; waits at most timeout_us, or forever if 0. */
+static int uart_get(uint8_t *b, uint32_t timeout_us)
+{
+    uint32_t t0 = now_us();
+    while (!XUartPs_IsReceiveData(UART_BASE))
+        if (timeout_us && now_us() - t0 > timeout_us)
+            return 0;
+    *b = (uint8_t)XUartPs_ReadReg(UART_BASE, XUARTPS_FIFO_OFFSET);
+    return 1;
+}
+
+/* Wait for the next frame A5 5A 'I' <784 bytes x_int> <sum mod 256>, skipping
+ * anything before its header. Returns OK with img filled, ERR_FRAME if the
+ * frame stops for BYTE_TIMEOUT_US, or ERR_CHECKSUM. x_int is 0..127, so a
+ * header cannot appear inside a payload. */
+static int recv_image(uint8_t img[N_IN])
+{
+    uint8_t b, prev = 0;
+    for (;;) {
+        uart_get(&b, 0);
+        if (prev == HDR0 && b == HDR1) {
+            if (!uart_get(&b, BYTE_TIMEOUT_US))
+                return ERR_FRAME;
+            if (b == 'I')
+                break;
+        }
+        prev = b;
+    }
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < N_IN; i++) {
+        if (!uart_get(&img[i], BYTE_TIMEOUT_US))
+            return ERR_FRAME;
+        sum += img[i];
+    }
+    if (!uart_get(&b, BYTE_TIMEOUT_US))
+        return ERR_FRAME;
+    return b == sum ? OK : ERR_CHECKSUM;
+}
+
+/* A5 5A 'R' <digit> <16 int8 logits> <cycles u32 LE> <sum of those 21 mod 256> */
+static void send_result(int digit, const int8_t *logits, uint32_t cycles)
+{
+    uint8_t p[RESULT_PAYLOAD], sum = 0;
+    p[0] = (uint8_t)digit;
+    memcpy(&p[1], logits, TPU_N_LOGITS);
+    for (int i = 0; i < 4; i++)
+        p[1 + TPU_N_LOGITS + i] = (uint8_t)(cycles >> (8 * i));
+    uart_put(HDR0);
+    uart_put(HDR1);
+    uart_put('R');
+    for (int i = 0; i < RESULT_PAYLOAD; i++) {
+        uart_put(p[i]);
+        sum += p[i];
+    }
+    uart_put(sum);
+}
+
+/* A5 5A 'E' <code> */
+static void send_error(int code)
+{
+    uart_put(HDR0);
+    uart_put(HDR1);
+    uart_put('E');
+    uart_put((uint8_t)code);
+}
+
+/* After a failed run: SOFT_RESET clears the sequencer and the units but keeps
+ * IMEM, WMEM and AMEM, so the pinned weights survive; the DMA is reset too. */
+static void recover(void)
+{
+    wr(TPU_REG_CTRL, TPU_CTRL_SOFT_RESET);
+    XAxiDma_Reset(&dma);
+    for (uint32_t t0 = now_us(); !XAxiDma_ResetIsDone(&dma) && now_us() - t0 < RUN_TIMEOUT_US;) {
+    }
+    XAxiDma_IntrDisable(&dma, XAXIDMA_IRQ_ALL_MASK, XAXIDMA_DMA_TO_DEVICE);
+}
+
+static void serve(const tpu_config_t *cfg)
+{
+    static uint8_t img[N_IN];
+    int8_t logits[TPU_INPUT_B][TPU_N_LOGITS];
+
+    xil_printf("[6] serving the draw app on this UART: waiting for image frames\r\n");
+    xil_printf("    close this terminal, then: python -m draw.draw_app --board\r\n");
+    for (uint32_t n = 1;; n++) {
+        int e = recv_image(img);
+        if (e == OK) {
+            memset(x_buf, 0, sizeof x_buf);
+            memcpy(x_buf, img, N_IN);   /* B = 1: word k = pixels 8k .. 8k+7 */
+            e = infer_x_buf(cfg, logits);
+        }
+        /* Print before replying: the laptop sends the next frame as soon as the
+         * reply arrives, and a long print then could overflow the RX FIFO. */
+        if (e == OK) {
+            int digit = argmax(logits[0]);
+            uint32_t cycles = rd(TPU_REG_CYC_TOTAL);
+            wr(TPU_REG_DISPLAY, (uint32_t)digit);
+            xil_printf("    frame %d: TPU %d, %d cycles\r\n", n, digit, cycles);
+            send_result(digit, logits[0], cycles);
+        } else if (e == ERR_CHECKSUM || e == ERR_FRAME) {
+            xil_printf("    frame %d: %s\r\n", n, e == ERR_CHECKSUM ? "bad checksum" : "truncated");
+            send_error(e);
+        } else {
+            xil_printf("    frame %d: TPU error: %s\r\n", n, why);
+            print_status();
+            recover();
+            wr(TPU_REG_DISPLAY, 0xE);
+            send_error(e);
+        }
+    }
 }
 
 int main(void)
 {
     const tpu_config_t *cfg = &TPU_CONFIGS[TPU_DEMO_CONFIG_INDEX];
     int8_t logits[TPU_INPUT_B][TPU_N_LOGITS];
-    const char *err;
 
     xil_printf("\r\n\r\n==== TPU bring-up (SPEC_VERSION %s) ====\r\n", TPU_SPEC_VERSION);
     xil_printf("config '%s': P=%d pinned tiles, B=%d, %d instructions\r\n\r\n",
                cfg->id, cfg->P, cfg->B, cfg->len);
+    if (cfg->B != 1)
+        fail("0", "the demo config must have B = 1 (serve() sends one image per run)");
 
     /* [1] Registers over AXI4-Lite, and the display. */
     xil_printf("[1] AXI4-Lite  ");
@@ -215,9 +361,8 @@ int main(void)
 
     /* [3] PRELOAD: all 800 weight tiles and both bias blocks into WMEM/AMEM. */
     xil_printf("[3] PRELOAD    ");
-    err = run(cfg->preload_xfers, cfg->n_preload_xfers, 0);
-    if (err)
-        fail("3", err);
+    if (run(cfg->preload_xfers, cfg->n_preload_xfers, 0))
+        fail("3", why);
     if (rd(TPU_REG_DDR_BYTES) != cfg->ddr_bytes_preload)
         fail("3", "DDR_BYTES differs from the compiler's prediction");
     xil_printf("%d bytes taken  PASS\r\n", rd(TPU_REG_DDR_BYTES));
@@ -225,9 +370,8 @@ int main(void)
 
     /* [4] One image, checked against the golden model, shown on the display. */
     xil_printf("[4] INFER      ");
-    err = infer(cfg, 0, logits);
-    if (err)
-        fail("4", err);
+    if (infer(cfg, 0, logits))
+        fail("4", why);
     int pred = argmax(logits[0]);
     wr(TPU_REG_DISPLAY, (uint32_t)pred);
     xil_printf("image 0: label %d, TPU %d, golden %d\r\n", labels[0], pred, argmax(golden_logits[0]));
@@ -244,9 +388,8 @@ int main(void)
     uint32_t cyc_min = 0xFFFFFFFFu, cyc_max = 0;
     uint32_t t0 = now_us();
     for (uint32_t i = 0; i < TPU_N_INPUT_IMAGES; i += cfg->B) {
-        err = infer(cfg, i, logits);
-        if (err)
-            fail("5", err);
+        if (infer(cfg, i, logits))
+            fail("5", why);
         uint32_t c = rd(TPU_REG_CYC_TOTAL);
         cyc_min = c < cyc_min ? c : cyc_min;
         cyc_max = c > cyc_max ? c : cyc_max;
@@ -270,16 +413,7 @@ int main(void)
     xil_printf("    cycles per run %d .. %d, %d ms for all runs (incl. ARM copies)\r\n",
                cyc_min, cyc_max, ms);
 
-    /* [6] Slideshow. */
-    xil_printf("[6] slideshow, one image every %d s\r\n", SLIDE_SECONDS);
-    for (uint32_t i = 0;; i = (i + 1) % TPU_N_INPUT_IMAGES) {
-        err = infer(cfg, i, logits);
-        if (err)
-            fail("6", err);
-        pred = argmax(logits[0]);
-        wr(TPU_REG_DISPLAY, (uint32_t)pred);
-        xil_printf("    image %3d  label %d  TPU %d%s\r\n", i, labels[i], pred,
-                   memcmp(logits[0], golden_logits[i], TPU_N_LOGITS) ? "  (NOT bit-exact)" : "");
-        sleep(SLIDE_SECONDS);
-    }
+    /* [6] The draw app. It also runs after a [5] FAIL: the app shows whether
+     * each answer is bit-exact. */
+    serve(cfg);
 }

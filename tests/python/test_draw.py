@@ -9,6 +9,7 @@ import struct
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from MNIST import config as C
 from MNIST import golden
@@ -241,6 +242,29 @@ def test_ui_hit_testing_and_sevenseg():
     assert ui.sevenseg("7") is ui.sevenseg("7")  # cached
 
 
+def test_ui_zoom():
+    """ZOOM scales the whole window; hit testing takes window pixels."""
+    from draw import ui
+
+    try:
+        assert ui.fit_zoom(3840, 2160) == 2.75 and ui.fit_zoom(1920, 1080) == 1.25
+        assert ui.fit_zoom(1024, 600) == 1.0
+        assert ui.set_zoom(9) == ui.ZOOM_MAX and ui.set_zoom(1.3) == 1.25
+        ui.set_zoom(2.0)
+        assert ui.screenshot(ui.UiState()).size == (2 * ui.W, 2 * ui.H)
+        x, y, w, h = ui.BTN_PREDICT
+        assert ui.hit(2 * (x + w // 2), 2 * (y + h // 2)) == "predict"
+        assert ui.hit(x + w // 2, y + h // 2) is None
+        assert ui.chart_row(2 * (ui.CHART[0] + 10), 2 * (ui.CHART[1] + 3 * ui.ROW_H + 2)) == 3
+        sw, sh = ui.SEVENSEG[0] + 2 * ui.SEG_PAD, ui.SEVENSEG[1] + 2 * ui.SEG_PAD
+        assert ui.sevenseg("8").size == (2 * sw, 2 * sh)
+        prev = Image.new("RGB", (C.PREVIEW_SIZE, C.PREVIEW_SIZE))
+        assert ui.zoomed(prev).size == (2 * C.PREVIEW_SIZE,) * 2
+        assert ui.zoomed(prev) is ui.zoomed(prev)
+    finally:
+        ui.set_zoom(1.0)
+
+
 @pytest.mark.skipif(os.environ.get("DRAW_GUI_TEST") != "1",
                     reason="opens a window; set DRAW_GUI_TEST=1 to run")
 def test_gui_smoke(q, tmp_path, monkeypatch):
@@ -261,8 +285,8 @@ def test_gui_smoke(q, tmp_path, monkeypatch):
             root.update()
             time.sleep(0.01)
 
-    def click(rect):
-        x, y = rect[0] + rect[2] // 2, rect[1] + rect[3] // 2
+    def click(rect):                                  # rect in logical pixels
+        x, y = ui.z(rect[0] + rect[2] / 2), ui.z(rect[1] + rect[3] / 2)
         app.main.event_generate("<Motion>", x=x, y=y)
         app.main.event_generate("<ButtonPress-1>", x=x, y=y)
         app.main.event_generate("<ButtonRelease-1>", x=x, y=y)
@@ -278,6 +302,7 @@ def test_gui_smoke(q, tmp_path, monkeypatch):
         assert app.st.golden_digit is None            # debounce not elapsed yet
         pump(0.5)
         assert app.st.golden_digit == 7 and app.st.verdict == "offline"
+        seven = np.asarray(app.drawing).copy()
         assert app.st.board_char is None and app.st.preview is not None
         click(ui.SEG_BOARD)                           # segmented control -> Board
         pump(0.8)
@@ -301,6 +326,26 @@ def test_gui_smoke(q, tmp_path, monkeypatch):
         pump(0.1)
         assert app.st.golden_digit is None and app.st.verdict == "idle"
         assert not np.asarray(app.drawing).any()
+
+        # Zoom: the window and the drawing surface grow, the model image does not.
+        app._zoom_by(+4)                              # Ctrl + four times: 1 -> 2
+        pump(0.2)
+        assert ui.ZOOM == 2.0 and "Zoom 200 %" in app.st.status
+        assert int(app.main["width"]) == 2 * ui.W and int(app.canvas["width"]) == 2 * C.CANVAS_SIZE
+        app.canvas.event_generate("<ButtonPress-1>", x=2 * pts[0][0], y=2 * pts[0][1])
+        for px, py in pts[1:]:
+            app.canvas.event_generate("<B1-Motion>", x=2 * px, y=2 * py)
+        app.canvas.event_generate("<ButtonRelease-1>", x=2 * pts[-1][0], y=2 * pts[-1][1])
+        pump(0.6)
+        assert np.array_equal(np.asarray(app.drawing), seven) and app.st.golden_digit == 7
+        assert np.asarray(app.view).shape == (2 * C.CANVAS_SIZE,) * 2 and app.view.getbbox()
+        app.set_zoom(app.zoom0)                       # Ctrl 0
+        pump(0.1)
+        assert ui.ZOOM == 1.0 and np.array_equal(np.asarray(app.view), seven)
+        click(ui.BTN_CLEAR)
+        pump(0.1)
+        assert app.st.verdict == "idle"
     finally:
         app.close()
         fb.stop()
+        ui.set_zoom(1.0)

@@ -1,12 +1,14 @@
 """Draw a digit, classify it with golden.py and (optionally) the board.
 
     python -m draw.draw_app                       # Offline mode (golden.py only)
-    python -m draw.draw_app --board --port /dev/ttyUSB0 --baud 115200
+    python -m draw.draw_app --board --port /dev/ttyUSB1 --baud 115200
+    python -m draw.draw_app --zoom 2              # window scale (default: fit the screen)
     python -m draw.draw_app --screenshot out.png  # offscreen picture of the window
     python -m draw.protocol fake-board            # a pty that answers like the board
 
 Keys: 0-9 save the drawing as draw/samples/<label>_<n>.npz, Esc clears,
-Enter predicts. Prediction also runs 300 ms after each mouse release.
+Enter predicts, Ctrl + / Ctrl - (or Ctrl + mouse wheel) zoom, Ctrl 0 goes back
+to the starting size. Prediction also runs 300 ms after each mouse release.
 
 Preprocessing (preprocess()) mimics how MNIST was made and has no tkinter
 dependency, so tests and scripts can import it on machines without tk.
@@ -181,17 +183,17 @@ class DrawApp:
     draw.protocol; drawing of the window is ui.paint(scene, state)."""
 
     def __init__(self, root, q, port: str = C.DEFAULT_PORT, baud: int = C.DEFAULT_BAUD,
-                 board: bool = False, link_factory=None) -> None:
+                 board: bool = False, link_factory=None, zoom: float = 1.0) -> None:
         import tkinter as tk
-
-        from PIL import ImageTk
 
         from . import protocol, ui
 
         self.tk, self.root, self.q, self.ui = tk, root, q, ui
         self.link_factory = link_factory or protocol.BoardLink
         self.link = None
-        self.drawing = new_drawing()
+        self.drawing = new_drawing()      # 280 x 280: what gets preprocessed and saved
+        self.strokes: list[list[tuple[float, float]]] = []   # in drawing pixels
+        self.zoom0 = ui.set_zoom(zoom)    # Ctrl 0 comes back here
         self.last_pt: tuple[int, int] | None = None
         self.pending_after = None
         self.results: "queue.Queue" = queue.Queue()
@@ -203,29 +205,23 @@ class DrawApp:
         root.title("TPU digit demo")
         root.configure(bg=C.UI_PLANE)
         root.resizable(False, False)
-        self.main = tk.Canvas(root, width=ui.W, height=ui.H, bg=C.UI_PLANE,
-                              highlightthickness=0, bd=0)
+        self.main = tk.Canvas(root, bg=C.UI_PLANE, highlightthickness=0, bd=0)
         self.main.pack()
-        root.update_idletasks()   # centre the fixed-size window on the screen
-        root.geometry(f"+{max(0, (root.winfo_screenwidth() - ui.W) // 2)}"
-                      f"+{max(0, (root.winfo_screenheight() - ui.H) // 3)}")
         self.scene = ui.TkScene(self.main)
 
-        # Drawing surface: shows the Pillow image itself, so what you see is
-        # exactly what gets preprocessed (and it is antialiased on X11 too).
-        S = C.CANVAS_SIZE
-        self.canvas = tk.Canvas(self.main, width=S, height=S, bg="black",
-                                highlightthickness=0, bd=0, cursor="pencil")
-        self.main.create_window(*ui.CANVAS_XY, anchor="nw", window=self.canvas)
-        self._ink = ImageTk.PhotoImage(self.drawing)
-        self.canvas.create_image(0, 0, anchor="nw", image=self._ink)
-        self._hint = self.canvas.create_text(S // 2, S // 2, text="Draw a digit here",
-                                             fill=C.UI_MUTED, font=self.scene.font(14))
+        # Drawing surface: the strokes of self.drawing, redrawn at the zoom (at
+        # zoom 1 it is exactly the image that gets preprocessed). A Pillow
+        # image, so it is antialiased on X11 too. _layout() sizes it.
+        self.canvas = tk.Canvas(self.main, bg="black", highlightthickness=0, bd=0,
+                                cursor="pencil")
+        self._canvas_win = self.main.create_window(0, 0, anchor="nw", window=self.canvas)
+        self._ink_item = self.canvas.create_image(0, 0, anchor="nw")
+        self._hint = self.canvas.create_text(0, 0, text="Draw a digit here", fill=C.UI_MUTED)
 
         self.port_var = tk.StringVar(value=port)
         self.baud_var = tk.StringVar(value=str(baud))
-        self._entry(self.port_var, ui.ENTRY_PORT)
-        self._entry(self.baud_var, ui.ENTRY_BAUD)
+        self._entries = [self._entry(self.port_var, ui.ENTRY_PORT),
+                         self._entry(self.baud_var, ui.ENTRY_BAUD)]
 
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._move)
@@ -234,26 +230,67 @@ class DrawApp:
         self.main.bind("<Leave>", self._hover)
         self.main.bind("<ButtonPress-1>", self._main_press)
         self.main.bind("<ButtonRelease-1>", self._main_release)
+        for seq, steps in (("<Control-plus>", 1), ("<Control-equal>", 1), ("<Control-KP_Add>", 1),
+                           ("<Control-Button-4>", 1), ("<Control-minus>", -1),
+                           ("<Control-KP_Subtract>", -1), ("<Control-Button-5>", -1)):
+            root.bind(seq, lambda _e, n=steps: self._zoom_by(n))
+        root.bind("<Control-MouseWheel>", lambda e: self._zoom_by(1 if e.delta > 0 else -1))
+        root.bind("<Control-0>", lambda _e: (self.set_zoom(self.zoom0), "break")[1])
         root.bind("<Key>", self._key)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        self._layout()
         self.repaint()
         root.after(50, self._poll)
 
-    def _entry(self, var, rect) -> None:
+    def _entry(self, var, rect) -> tuple:
         tk = self.tk
-        x, y, w, h = rect
         frame = tk.Frame(self.main, bg=C.UI_RAISED, highlightthickness=1,
                          highlightbackground=C.UI_AXIS)
         e = tk.Entry(frame, textvariable=var, bg=C.UI_RAISED, fg=C.UI_TEXT,
                      insertbackground=C.UI_TEXT, relief="flat", bd=0, highlightthickness=0,
-                     selectbackground=C.UI_AXIS, selectforeground=C.UI_TEXT,
-                     font=self.scene.font(12, mono=True))
-        e.pack(fill="both", expand=True, padx=8)
+                     selectbackground=C.UI_AXIS, selectforeground=C.UI_TEXT)
+        e.pack(fill="both", expand=True)
         e.bind("<FocusIn>", lambda _e: frame.configure(highlightbackground=C.UI_TEXT_2))
         e.bind("<FocusOut>", lambda _e: frame.configure(highlightbackground=C.UI_AXIS))
         for seq in ("<Return>", "<Escape>"):
             e.bind(seq, lambda _e: (self.main.focus_set(), "break")[1])
-        self.main.create_window(x, y, anchor="nw", window=frame, width=w, height=h)
+        item = self.main.create_window(0, 0, anchor="nw", window=frame)
+        return e, item, rect
+
+    def _layout(self) -> None:
+        """Size and place the Tk widgets for the current zoom; ui.paint does the rest."""
+        from PIL import ImageTk
+
+        ui, z, root = self.ui, self.ui.z, self.root
+        self.main.configure(width=z(ui.W), height=z(ui.H))
+        side = z(C.CANVAS_SIZE)
+        self.canvas.configure(width=side, height=side)
+        self.main.coords(self._canvas_win, z(ui.CANVAS_XY[0]), z(ui.CANVAS_XY[1]))
+        self.canvas.coords(self._hint, side // 2, side // 2)
+        self.canvas.itemconfigure(self._hint, font=self.scene.font(z(14)))
+        self._ink = ImageTk.PhotoImage("L", (side, side))
+        self.canvas.itemconfigure(self._ink_item, image=self._ink)
+        self._redraw_view()
+        for entry, item, (x, y, w, h) in self._entries:
+            self.main.coords(item, z(x), z(y))
+            self.main.itemconfigure(item, width=z(w), height=z(h))
+            entry.configure(font=self.scene.font(z(12), mono=True))
+            entry.pack_configure(padx=z(8))
+        root.update_idletasks()   # centre the fixed-size window on the screen
+        root.geometry(f"+{max(0, (root.winfo_screenwidth() - z(ui.W)) // 2)}"
+                      f"+{max(0, (root.winfo_screenheight() - z(ui.H)) // 3)}")
+
+    def set_zoom(self, zoom: float) -> None:
+        before = self.ui.ZOOM
+        if self.ui.set_zoom(zoom) == before:
+            return
+        self._layout()
+        self._status(f"Zoom {round(self.ui.ZOOM * 100)} % (Ctrl +, Ctrl -, Ctrl 0 resets)")
+        self.repaint()
+
+    def _zoom_by(self, steps: int) -> str:
+        self.set_zoom(self.ui.ZOOM + steps * self.ui.ZOOM_STEP)
+        return "break"
 
     def repaint(self) -> None:
         self.ui.paint(self.scene, self.st)
@@ -263,7 +300,26 @@ class DrawApp:
 
     # ---- drawing -------------------------------------------------------
     def _show_ink(self) -> None:
-        self._ink.paste(self.drawing.filter(ImageFilter.GaussianBlur(0.7)))
+        self._ink.paste(self.view.filter(ImageFilter.GaussianBlur(0.7 * self.ui.ZOOM)))
+
+    def _redraw_view(self) -> None:
+        """The on-screen copy of the strokes at the current zoom."""
+        zm, side = self.ui.ZOOM, self.ui.z(C.CANVAS_SIZE)
+        self.view = Image.new("L", (side, side), 0)
+        draw_strokes([[(x * zm, y * zm) for x, y in s] for s in self.strokes],
+                     C.BRUSH_RADIUS * zm, self.view)
+        self._show_ink()
+
+    def _ink_segment(self, p0: tuple[float, float], p1: tuple[float, float]) -> None:
+        """One brush segment in drawing pixels: on the model image and on screen."""
+        zm = self.ui.ZOOM
+        draw_segment(self.drawing, p0, p1)
+        draw_segment(self.view, (p0[0] * zm, p0[1] * zm), (p1[0] * zm, p1[1] * zm),
+                     C.BRUSH_RADIUS * zm)
+        self._show_ink()
+
+    def _canvas_pt(self, e) -> tuple[float, float]:
+        return e.x / self.ui.ZOOM, e.y / self.ui.ZOOM
 
     def _press(self, e) -> None:
         self.main.focus_set()
@@ -271,15 +327,16 @@ class DrawApp:
             self.root.after_cancel(self.pending_after)
             self.pending_after = None
         self.canvas.itemconfigure(self._hint, state="hidden")
-        self.last_pt = (e.x, e.y)
-        draw_segment(self.drawing, self.last_pt, self.last_pt)
-        self._show_ink()
+        self.last_pt = self._canvas_pt(e)
+        self.strokes.append([self.last_pt])
+        self._ink_segment(self.last_pt, self.last_pt)
 
     def _move(self, e) -> None:
         if self.last_pt is not None:
-            draw_segment(self.drawing, self.last_pt, (e.x, e.y))
-            self.last_pt = (e.x, e.y)
-            self._show_ink()
+            p = self._canvas_pt(e)
+            self._ink_segment(self.last_pt, p)
+            self.strokes[-1].append(p)
+            self.last_pt = p
 
     def _release(self, _e) -> None:
         self.last_pt = None
@@ -290,7 +347,8 @@ class DrawApp:
             self.root.after_cancel(self.pending_after)
             self.pending_after = None
         self.drawing = new_drawing()
-        self._ink.paste(self.drawing)
+        self.strokes = []
+        self._redraw_view()
         self.canvas.itemconfigure(self._hint, state="normal")
         self.last_x = None
         st = self.st
@@ -442,8 +500,8 @@ class DrawApp:
         self.repaint()
 
     def _key(self, e) -> None:
-        if isinstance(e.widget, self.tk.Entry):
-            return
+        if isinstance(e.widget, self.tk.Entry) or getattr(e, "state", 0) & 0x4:
+            return                       # typing in an entry, or a Ctrl shortcut
         if e.char and e.char in "0123456789":
             if preprocess(self.drawing) is None:
                 self._status("Nothing to save: the canvas is empty.")
@@ -512,16 +570,21 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--board", action="store_true", help="start in Board mode")
     ap.add_argument("--port", default=C.DEFAULT_PORT)
     ap.add_argument("--baud", type=int, default=C.DEFAULT_BAUD)
+    ap.add_argument("--zoom", type=float, metavar="X",
+                    help="window scale, 0.75-4 (default: fit the screen; Ctrl +/- change it)")
     ap.add_argument("--screenshot", type=Path, metavar="PNG",
                     help="write an offscreen picture of the window and exit (no display needed)")
     a = ap.parse_args(argv)
 
     from MNIST import golden
 
+    from . import ui
+
     if not C.QMODEL_PATH.exists():
         raise SystemExit(f"{C.QMODEL_PATH} not found: run `python -m MNIST.build_all` first")
     q = golden.QModel.load()
     if a.screenshot:
+        ui.set_zoom(a.zoom or 1.0)
         demo_screenshot(q, board=True).save(a.screenshot)
         print(f"wrote {a.screenshot}")
         return
@@ -531,7 +594,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("tkinter is missing: install the tk package for this Python "
                          "(openSUSE: sudo zypper install python311-tk)") from e
     root = tk.Tk()
-    DrawApp(root, q, a.port, a.baud, a.board)
+    zoom = a.zoom or ui.fit_zoom(root.winfo_screenwidth(), root.winfo_screenheight())
+    DrawApp(root, q, a.port, a.baud, a.board, zoom=zoom)
     root.mainloop()
 
 

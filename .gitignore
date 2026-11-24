@@ -19,3 +19,5 @@ RTL/verif/build/
 
 # Vivado / Vitis build output (board/vivado/build.tcl, board/firmware/build.tcl)
 board/build/
+# Xilinx tools scratch (xsct drops .Xil/ in the working directory)
+.Xil/

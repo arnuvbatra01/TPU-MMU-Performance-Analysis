@@ -9,8 +9,10 @@ first. On openSUSE, tkinter comes from `sudo zypper install python311-tk`.
 
 ```sh
 python -m draw.draw_app                                  # Offline: golden.py only
-python -m draw.draw_app --board --port /dev/ttyUSB0      # with the Blackboard
+python -m draw.draw_app --board --port /dev/ttyUSB1      # with the Blackboard
+python -m draw.draw_app --zoom 2                         # window scale (default: fit the screen)
 python -m draw.protocol fake-board                       # no board? a pty that answers like one
+python -m draw.protocol check-board -n 100               # board check without the window
 python -m draw.draw_app --screenshot draw/screenshot.png # picture of the window, no display needed
 ```
 
@@ -26,13 +28,15 @@ text looks slightly different.
 | Release | Predict after 300 ms |
 | Enter / Predict | Predict now |
 | Esc / Clear | Clear the canvas |
+| Ctrl + / Ctrl - / Ctrl + wheel | Zoom the window in 25 % steps (75-400 %); Ctrl 0 goes back to the starting size |
 | 0-9 | Save the drawing as `draw/samples/<label>_<n>.npz` |
 | Offline / Board switch, Port, Baud | Choose the backend. The serial port opens on first use and reopens if Port or Baud changes |
 | Hover a logit row | Exact golden and board values for that class |
 
 The window has three cards:
 
-- **Draw**: the 280x280 canvas. It shows the same image that gets preprocessed.
+- **Draw**: the 280x280 canvas. It shows the same strokes that get preprocessed,
+  redrawn at the zoom; the drawing itself stays 280x280 at any zoom.
 - **Model input**: the preprocessed 28x28 input at 5x scale (the main debugging
   aid), with the ink bounding box and the centring shift.
 - **Results**: the golden digit, the board's digit on a seven-segment display
@@ -42,6 +46,10 @@ The window has three cards:
 
 The look lives in `ui.py`: `paint(scene, state)` draws the whole window from a
 small state object, either onto the Tk canvas or into an offscreen image.
+The layout is in logical pixels; `ui.set_zoom()` scales positions and fonts
+and redraws the shapes at the new size, so the window stays sharp. At startup
+the zoom fills at most 80 % of the screen width and 75 % of its height
+(2.75 on a 3840x2160 monitor, 1.25 on 1920x1080).
 Colours are the `UI_*` tokens in `MNIST/config.py`.
 
 ## Preprocessing (`preprocess()`, no tkinter needed)

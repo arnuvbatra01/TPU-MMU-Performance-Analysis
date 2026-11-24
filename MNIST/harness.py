@@ -1,7 +1,7 @@
 """Experiment harness: sweep configs, UART capture, CSV and the report figures.
 
   python -m MNIST.harness configs
-  python -m MNIST.harness capture --port /dev/ttyUSB0 [--baud 115200]
+  python -m MNIST.harness capture --port /dev/ttyUSB1 [--baud 115200]
   python -m MNIST.harness fake                     # perfmodel CSV, before the board works
   python -m MNIST.harness figures [--csv results/results.csv] [--fclk 100e6] [--throttle 4]
 

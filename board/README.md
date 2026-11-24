@@ -1,10 +1,12 @@
 # Board: the TPU on the Blackboard
 
-Bitstream, platform and a bare-metal bring-up program for `RTL/` on the
-RealDigital Blackboard (XC7Z007S). Everything runs on the ARM: the weights,
-1,000 test images and the programs are compiled into the ELF, and nothing is
-streamed from the PC. The predicted digit goes on the seven-segment display
-through the `DISPLAY` register; the details go to the UART.
+Bitstream, platform and a bare-metal program for `RTL/` on the RealDigital
+Blackboard (XC7Z007S). The weights, the programs and 1,000 test images are
+compiled into the ELF. At boot it runs a self-test on those images, then
+serves the draw app (`draw/`): it waits on the UART for a 28x28 image from the
+laptop, runs it through the TPU over the DMA with the weights still pinned,
+and replies with the logits. The predicted digit goes on the seven-segment
+display through the `DISPLAY` register.
 
 ```sh
 # once per model: headers for the firmware (MNIST/artifacts/*.h)
@@ -19,6 +21,24 @@ python -m serial.tools.miniterm /dev/ttyUSB1 115200      # in another terminal
 xsct board/firmware/run.tcl
 ```
 
+## Draw demo
+
+After `run.tcl`, close miniterm (two programs reading one port split the
+bytes between them), then on the same machine:
+
+```sh
+python -m draw.protocol check-board -n 100     # no window: 100 test images, compared with golden.py
+python -m draw.draw_app --board                # draw a digit
+```
+
+Both default to `/dev/ttyUSB1` (`config.DEFAULT_PORT`). `check-board` sends
+test images 1000 onwards, which the ELF does not hold, so every answer has
+come over the link. The protocol is in `draw/README.md`. The board answers a
+bad checksum with error 1, a frame that stops for 250 ms with error 2, and a
+failed run with error 3 (timeout) or 4. After a failed run it soft-resets the
+TPU and the DMA and keeps serving: SOFT_RESET keeps IMEM, WMEM and AMEM, so
+the weights stay pinned.
+
 Run `vivado` from `board/build/` (it drops `ps7_summary.html` in the working
 directory). All output goes to `board/build/` (gitignored). Needs Vivado and
 Vitis 2024.1 (`vivado`, `xsct` on the PATH).
@@ -30,7 +50,7 @@ Vitis 2024.1 (`vivado`, `xsct` on the PATH).
 | `vivado/build.tcl` | Block design, synthesis, implementation, `tpu_board.bit`, `tpu_board.xsa`, utilization and timing reports |
 | `vivado/ps7_blackboard.tcl` | PS7 settings copied from `~/DMA_Test` (the design that already runs `dma_display`): DDR3L, UART1 on MIO 48/49, GP0 and HP0 |
 | `vivado/tpu_board.xdc` | Display and switch pins (same as `examples/counter/display_num.xdc`) |
-| `firmware/src/tpu_demo.c` | The bring-up program |
+| `firmware/src/tpu_demo.c` | Self-test, then the board side of `draw/protocol.py` |
 | `firmware/build.tcl` | xsct: platform from the XSA (stdout on `ps7_uart_1`), app, `tpu_demo.elf` |
 | `firmware/run.tcl` | xsct: reset, program the FPGA, `ps7_init`, download, run (what Vitis's Run button does) |
 
@@ -60,7 +80,7 @@ Each stage prints PASS or stops with FAIL, the reason, `STATUS` and
 | [3] PRELOAD | The program halts and `DDR_BYTES` = 51,520 | Timed out in `WAIT` with `DDR_BYTES` short: the stream is not arriving (DMA config, cache flush, HP0) |
 | [4] INFER, image 0 | The 16 logits equal `golden_logits[0]`; the display shows the predicted digit | Logits differ: datapath, timing or layout problem; the program prints both sets |
 | [5] 1,000 images | Bit-exact count, TPU vs golden accuracy, cycles per run | |
-| [6] Slideshow | One image every 2 s, prediction on the display, label on the UART | |
+| [6] Serve | Waits for image frames from the draw app; one line per frame on the UART | Error frames, see Draw demo |
 
 Demo config (`P = 800`, all weights pinned, `B = 1`). The Verilator numbers
 to compare with the board:
@@ -100,4 +120,3 @@ the clock; pass `--fclk 90.9e6` to the harness when converting to time.
 1. The sweep: the same firmware structure, looping over `TPU_CONFIGS[]` and
    the throttles and printing the harness's CSV lines
    (`python -m MNIST.harness capture`).
-2. The drawing demo over the UART (`draw/`).
