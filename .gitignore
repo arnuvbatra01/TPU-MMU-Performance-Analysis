@@ -16,3 +16,6 @@ MNIST/results/figures/fake/
 
 # RTL simulation build output (python -m MNIST.rtlsim)
 RTL/verif/build/
+
+# Vivado / Vitis build output (board/vivado/build.tcl, board/firmware/build.tcl)
+board/build/

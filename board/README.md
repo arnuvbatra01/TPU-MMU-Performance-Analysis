@@ -1,0 +1,103 @@
+# Board: the TPU on the Blackboard
+
+Bitstream, platform and a bare-metal bring-up program for `RTL/` on the
+RealDigital Blackboard (XC7Z007S). Everything runs on the ARM: the weights,
+1,000 test images and the programs are compiled into the ELF, and nothing is
+streamed from the PC. The predicted digit goes on the seven-segment display
+through the `DISPLAY` register; the details go to the UART.
+
+```sh
+# once per model: headers for the firmware (MNIST/artifacts/*.h)
+python -m MNIST.build_all
+
+# bitstream + XSA (about 6 min), then the ELF (about 2 min)
+cd board/build && vivado -mode batch -source ../vivado/build.tcl && cd ../..
+xsct board/firmware/build.tcl
+
+# with the board plugged in: open the UART, then program and run over JTAG
+python -m serial.tools.miniterm /dev/ttyUSB1 115200      # in another terminal
+xsct board/firmware/run.tcl
+```
+
+Run `vivado` from `board/build/` (it drops `ps7_summary.html` in the working
+directory). All output goes to `board/build/` (gitignored). Needs Vivado and
+Vitis 2024.1 (`vivado`, `xsct` on the PATH).
+
+## Files
+
+| File | What it does |
+| --- | --- |
+| `vivado/build.tcl` | Block design, synthesis, implementation, `tpu_board.bit`, `tpu_board.xsa`, utilization and timing reports |
+| `vivado/ps7_blackboard.tcl` | PS7 settings copied from `~/DMA_Test` (the design that already runs `dma_display`): DDR3L, UART1 on MIO 48/49, GP0 and HP0 |
+| `vivado/tpu_board.xdc` | Display and switch pins (same as `examples/counter/display_num.xdc`) |
+| `firmware/src/tpu_demo.c` | The bring-up program |
+| `firmware/build.tcl` | xsct: platform from the XSA (stdout on `ps7_uart_1`), app, `tpu_demo.elf` |
+| `firmware/run.tcl` | xsct: reset, program the FPGA, `ps7_init`, download, run (what Vitis's Run button does) |
+
+## Block design
+
+```
+PS7 M_AXI_GP0 -> AXI Interconnect -> AXI DMA S_AXI_LITE   0x4040_0000
+                                  -> tpu_0 s_axi          0x43C0_0000 (4 KB)
+AXI DMA M_AXI_MM2S -> AXI Interconnect -> PS7 S_AXI_HP0 (DDR)
+AXI DMA M_AXIS_MM2S (64-bit) -> tpu_0 s_axis
+tpu_0 sw / seg / an -> board pins
+```
+
+Same shape as DMA_Test with `tpu_top` in place of `dma_display`. The DMA is
+MM2S only, no scatter-gather, 64 bits on both sides (DMA_Test's was 32), with
+a 23-bit length register.
+
+## What the program checks
+
+Each stage prints PASS or stops with FAIL, the reason, `STATUS` and
+`DDR_BYTES`, and an `E` on the display.
+
+| Stage | Checks | If it fails |
+| --- | --- | --- |
+| [1] AXI4-Lite | `ID` = 0x54505538, `VERSION` = 0x00010100, `DISPLAY` reads back; the display shows 8 | Wrong bitstream, wrong base address, or `ps7_post_config` not run (PL not reachable) |
+| [2] IMEM | `IMEM_ADDR` ends at the program length (1,618 instructions for the demo) | Register writes are lost |
+| [3] PRELOAD | The program halts and `DDR_BYTES` = 51,520 | Timed out in `WAIT` with `DDR_BYTES` short: the stream is not arriving (DMA config, cache flush, HP0) |
+| [4] INFER, image 0 | The 16 logits equal `golden_logits[0]`; the display shows the predicted digit | Logits differ: datapath, timing or layout problem; the program prints both sets |
+| [5] 1,000 images | Bit-exact count, TPU vs golden accuracy, cycles per run | |
+| [6] Slideshow | One image every 2 s, prediction on the display, label on the UART | |
+
+Demo config (`P = 800`, all weights pinned, `B = 1`). The Verilator numbers
+to compare with the board:
+
+| Run | total | active | wstall | dmawait | ddr_bytes |
+| --- | --- | --- | --- | --- | --- |
+| PRELOAD | 6,444 | 0 | 0 | 6,438 | 51,520 |
+| INFER (one image) | 6,728 | 800 | 5,550 | 104 | 832 |
+
+The simulation assumes the stream always has data waiting. On the board,
+`dmawait` can be larger if the DMA cannot deliver one 8-byte beat per cycle.
+The other counters should match exactly.
+
+## Clock and timing
+
+`FCLK_MHZ` picks the PL clock (default 90, which the PS makes as 1000 MHz / 11
+= 90.9 MHz). Vivado 2024.1 results for the whole block design:
+
+| FCLK | RTL | WNS | LUTs | FFs | BRAM tiles | DSP48 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 100 MHz | as committed | -0.418 ns | 8,786 (61 %) | 5,592 | 26 / 50 | 0 |
+| 100 MHz | `(* use_dsp = "yes" *)` on `module pe` | -0.385 ns | 3,876 (27 %) | | 26 / 50 | 64 / 66 |
+| **90.9 MHz** | **as committed (the default)** | **+0.139 ns** | 8,762 (61 %) | 5,592 | 26 / 50 | 0 |
+
+At 100 MHz every failing path is ACTIVATE's requantize stage (`relu_child`):
+the rounding add, the 34-bit arithmetic shift and the clip in one cycle, 18
+logic levels. `RTL/README.md` predicted this path. Vivado also builds the 64 PE
+multipliers from LUTs unless `pe` carries `use_dsp`. That attribute halves the
+LUT count but does not fix the requantize path. Cycle counts do not depend on
+the clock; pass `--fclk 90.9e6` to the harness when converting to time.
+
+`ps7_init` sets the PL clock, so always use the one from this design's XSA
+(`run.tcl` does) and not DMA_Test's.
+
+## Next steps
+
+1. The sweep: the same firmware structure, looping over `TPU_CONFIGS[]` and
+   the throttles and printing the harness's CSV lines
+   (`python -m MNIST.harness capture`).
+2. The drawing demo over the UART (`draw/`).
