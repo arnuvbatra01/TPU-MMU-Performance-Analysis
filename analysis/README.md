@@ -26,6 +26,34 @@ The guide's four report figures, in the harness's own format, come from the
 same CSV: `python -m MNIST.harness figures --csv analysis/data/results.csv
 --out analysis/figures/harness`.
 
+## CMEM vs normal
+
+The headline comparison, with nothing else varied but the DDR bandwidth:
+
+- **Normal** (`P = 0`): all 800 weight tiles are streamed from DDR for every
+  batch, through two small on-chip staging buffers.
+- **CMEM** (`P = 800`): all 800 weight tiles stay on-chip. They are loaded
+  once, before the measurement, and that load is not counted.
+
+![CMEM vs normal](figures/fig6_cmem_vs_normal.png)
+
+| DDR bandwidth | Normal (k inf/s) | CMEM (k inf/s) | CMEM speedup |
+| ---: | ---: | ---: | ---: |
+| 727 MB/s (N = 1) | 92.7 | 96.3 | 1.04x |
+| 364 MB/s (N = 2) | 49.3 | 87.3 | 1.77x |
+| 182 MB/s (N = 4) | 25.0 | 73.5 | 2.94x |
+| 91 MB/s (N = 8) | 12.6 | 55.8 | 4.44x |
+| 45 MB/s (N = 16) | 6.3 | 37.7 | 5.98x |
+
+Both columns are the prefetch-on rows at B = 8. Prefetch makes the normal TPU
+faster, so this is the stronger baseline: against normal without prefetch,
+CMEM would look better (1.85x at N = 1, 6.29x at N = 16). With everything
+pinned the prefetch-on and prefetch-off programs are identical. The input
+images come from DDR in both cases, so CMEM slows down with bandwidth too.
+
+The other figures look inside this comparison: partial pinning, prefetch, and
+where the cycles go.
+
 ## Findings
 
 **The board matches the model.** All 95 rows are bit-exact with the golden
@@ -78,7 +106,7 @@ CMEM.
 - Throughput is the accelerator's: images x f_clk / the TPU's own cycle
   counter (START to HALT). The ARM's copies and cache flushes between runs
   are not included.
-- Rows that are not bit-exact are left out of figures 1-4 and listed as a
+- Rows that are not bit-exact are left out of figures 1-4 and 6 and listed as a
   warning (none in this run).
 - Colours: throttle is ordinal (each step halves the bandwidth), so it is one
   blue ramp, darker = more bandwidth; the cycle categories use fixed

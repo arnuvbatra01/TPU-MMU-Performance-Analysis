@@ -240,6 +240,40 @@ def fig_roofline(good: list[dict], f_clk: float, plt) -> list[Path]:
     return _save(fig, "fig4_roofline")
 
 
+def fig_cmem_vs_normal(good: list[dict], f_clk: float, plt) -> list[Path]:
+    """Normal TPU (every weight streamed from DDR) against CMEM (every weight on-chip).
+
+    Only the two ends of the sweep, P = 0 and P = 800. Both use the prefetch-on
+    rows: prefetch speeds up the normal TPU and has nothing to fetch when every
+    weight is pinned, so this is the stronger baseline and the gap is CMEM's.
+    """
+    sides = ((0, "Normal: all weights streamed from DDR", "#eb6834"),
+             (C.N_TILES, "CMEM: all weights kept on-chip", "#2a78d6"))
+    fig, ax = plt.subplots(figsize=(5.4, 3.2))
+    x = np.arange(len(C.THROTTLES))
+    width, gap = 0.3, 0.03
+    ips = {}
+    for side, (P, name, color) in zip((-1, 1), sides):
+        ips[P] = np.array([one(good, P=P, prefetch=1, throttle=t)["ips"] for t in C.THROTTLES])
+        ax.bar(x + side * (width + gap) / 2, ips[P] / 1e3, width=width, color=color, label=name)
+    for i, (normal, cmem) in enumerate(zip(ips[0], ips[C.N_TILES])):
+        ax.annotate(f"{cmem / normal:.2f}x", (i + (width + gap) / 2, cmem / 1e3), xytext=(0, 3),
+                    textcoords="offset points", ha="center", fontsize=8, fontweight="bold",
+                    color=INK, bbox={"facecolor": SURFACE, "edgecolor": "none", "pad": 0.8})
+    ax.set_xticks(x, [f"{C.BEAT_BYTES / t * f_clk / 1e6:.0f}\n" + ("(full)" if t == 1 else f"(1/{t})")
+                      for t in C.THROTTLES])
+    ax.tick_params(axis="x", length=0)
+    ax.set_ylim(0, 125)
+    ax.set_yticks(range(0, 101, 25))
+    ax.set_xlabel("DDR bandwidth, MB/s (fraction of full speed)")
+    ax.set_ylabel("Thousand inferences / s")
+    ax.set_title("CMEM vs normal: CMEM helps more as DDR gets slower")
+    ax.legend(loc="upper right", handlelength=1.0, borderaxespad=0.2)
+    fig.text(0.0, -0.1, "Labels: CMEM speedup over normal. Measured on the board, batch of 8. "
+             "The one-time CMEM load is not counted.", fontsize=7, color=MUTED, va="top")
+    return _save(fig, "fig6_cmem_vs_normal")
+
+
 def fig_validation(rows: list[dict], plt) -> list[Path]:
     """The board against the compiler (DDR bytes) and the cycle model (perfmodel)."""
     fig, (a, b) = plt.subplots(1, 2, figsize=(7.0, 2.9), gridspec_kw={"wspace": 0.3})
@@ -364,6 +398,7 @@ def main(argv: list[str] | None = None) -> None:
     paths += fig_breakdown(good, plt)
     paths += fig_roofline(good, a.fclk, plt)
     paths += fig_validation(rows, plt)
+    paths += fig_cmem_vs_normal(good, a.fclk, plt)
     plt.close("all")
     SUMMARY.write_text(summary(rows, good, a.fclk, a.csv.resolve()))
     print(f"[analysis] {len(rows)} rows; {len(paths)} figure files -> {FIG_DIR}; table -> {SUMMARY}")
