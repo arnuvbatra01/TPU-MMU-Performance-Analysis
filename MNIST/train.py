@@ -92,7 +92,7 @@ def save(model: MLP, info: dict) -> None:
 
 
 def load() -> MLP:
-    ckpt = torch.load(C.MODEL_FP32_PATH, map_location="cpu", weights_only=False)
+    ckpt = torch.load(C.model_file(C.MODEL_FP32_PATH), map_location="cpu", weights_only=False)
     model = MLP()
     model.load_state_dict(ckpt["state_dict"])
     model.eval()

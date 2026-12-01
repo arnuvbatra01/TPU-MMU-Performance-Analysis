@@ -287,7 +287,7 @@ def summary(rows: list[dict], good: list[dict], f_clk: float, csv_path: Path) ->
     same = sum(all(r[k] == r["model"][k] for k in ("cycles_active", "cycles_wstall",
                                                     "cycles_wload")) for r in rows)
     try:
-        shown = csv_path.relative_to(C.REPO_ROOT)
+        shown = csv_path.relative_to(C.REPO_ROOT).as_posix()
     except ValueError:
         shown = csv_path
     out = [
@@ -339,11 +339,16 @@ def summary(rows: list[dict], good: list[dict], f_clk: float, csv_path: Path) ->
 
 
 def main(argv: list[str] | None = None) -> None:
+    global FIG_DIR, SUMMARY
+
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--csv", type=Path, default=DATA_CSV)
     ap.add_argument("--fclk", type=float, default=C.F_CLK_HZ, help="PL clock in Hz")
+    ap.add_argument("--out", type=Path, default=HERE,
+                    help="where summary.md and figures/ go (default: analysis/)")
     a = ap.parse_args(argv)
+    FIG_DIR, SUMMARY = a.out / "figures", a.out / "summary.md"
 
     import matplotlib
 

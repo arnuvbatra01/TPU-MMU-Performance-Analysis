@@ -1,8 +1,8 @@
 """Regenerate everything end to end, deterministically, on CPU.
 
-    python -m MNIST.build_all            # reuse artifacts/model_fp32.pt if present
+    python -m MNIST.build_all            # reuse the float model (artifacts/, else pretrained/)
     python -m MNIST.build_all --retrain  # retrain the float model too (~20 s)
-    python -m MNIST.build_all --clean    # delete artifacts/ first (full rebuild)
+    python -m MNIST.build_all --clean    # delete artifacts/ first, then retrain (full rebuild)
 
 Steps: train -> quantize -> compile + static checks -> isasim vs golden for
 every config (B = 1 and 8) -> export -> fake-CSV figures.
@@ -49,7 +49,7 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--retrain", action="store_true", help="retrain even if a model exists")
-    ap.add_argument("--clean", action="store_true", help="delete artifacts/ first")
+    ap.add_argument("--clean", action="store_true", help="delete artifacts/ first, then retrain")
     ap.add_argument("--skip-verify", action="store_true", help="skip the simulator sweep")
     ap.add_argument("--no-figures", action="store_true", help="skip fake-CSV figures")
     a = ap.parse_args(argv)
@@ -61,11 +61,11 @@ def main(argv: list[str] | None = None) -> None:
         shutil.rmtree(C.ARTIFACTS_DIR)
     C.ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    if a.retrain or not C.MODEL_FP32_PATH.exists():
+    if a.retrain or a.clean or not C.model_file(C.MODEL_FP32_PATH).exists():
         model, info = train.train()
         train.save(model, info)
     else:
-        print(f"[train] reusing {C.MODEL_FP32_PATH} (pass --retrain to retrain)")
+        print(f"[train] reusing {C.model_file(C.MODEL_FP32_PATH)} (pass --retrain to retrain)")
     model = train.load()
 
     q, qp = quantize.quantize(model)

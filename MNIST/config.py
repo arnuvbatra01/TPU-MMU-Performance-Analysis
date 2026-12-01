@@ -36,6 +36,7 @@ PKG_DIR = Path(__file__).resolve().parent          # ESE_6800/MNIST
 REPO_ROOT = PKG_DIR.parent                         # ESE_6800
 DATA_DIR = PKG_DIR / "data"                        # downloaded MNIST (gitignored)
 ARTIFACTS_DIR = PKG_DIR / "artifacts"              # generated outputs (gitignored)
+PRETRAINED_DIR = PKG_DIR / "pretrained"            # the model the board ran (in git)
 RESULTS_DIR = PKG_DIR / "results"                  # UART captures and figures
 FIGURES_DIR = RESULTS_DIR / "figures"
 RTL_VECTORS_DIR = REPO_ROOT / "RTL" / "verif" / "vectors"  # export mirror
@@ -43,6 +44,12 @@ RTL_VECTORS_DIR = REPO_ROOT / "RTL" / "verif" / "vectors"  # export mirror
 MODEL_FP32_PATH = ARTIFACTS_DIR / "model_fp32.pt"
 QMODEL_PATH = ARTIFACTS_DIR / "qmodel.npz"         # integer tensors
 QPARAMS_PATH = ARTIFACTS_DIR / "qparams.json"
+
+
+def model_file(path: Path) -> Path:
+    """`path` (in artifacts/) if it was built here, else the copy shipped in pretrained/."""
+    return path if path.exists() else PRETRAINED_DIR / path.name
+
 
 SEED = 6800
 

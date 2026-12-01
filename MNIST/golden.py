@@ -105,8 +105,8 @@ class QModel:
                  **{k: np.int64(v) for k, v in self.exponents().items()})
 
     @classmethod
-    def load(cls, path: Path = C.QMODEL_PATH) -> "QModel":
-        z = np.load(path)
+    def load(cls, path: Path | None = None) -> "QModel":
+        z = np.load(path or C.model_file(C.QMODEL_PATH))
         return cls(W1=z["W1"], b1=z["b1"], W2=z["W2"], b2=z["b2"],
                    fx=int(z["fx"]), fw1=int(z["fw1"]), fw2=int(z["fw2"]),
                    fh=int(z["fh"]), fo=int(z["fo"]))
@@ -130,8 +130,8 @@ def predict(logits: np.ndarray) -> np.ndarray:
     return np.argmax(np.asarray(logits)[:, :C.N_CLASSES], axis=1)
 
 
-def load_qparams(path: Path = C.QPARAMS_PATH) -> dict:
-    return json.loads(Path(path).read_text())
+def load_qparams(path: Path | None = None) -> dict:
+    return json.loads(Path(path or C.model_file(C.QPARAMS_PATH)).read_text())
 
 
 __all__ = ["round_shift", "layer", "mlp", "predict", "QModel", "OverflowError32",

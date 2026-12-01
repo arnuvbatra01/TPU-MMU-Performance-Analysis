@@ -1,0 +1,10 @@
+# Same line endings on every OS.
+* text=auto eol=lf
+
+# Measured on the board: keep byte for byte (the UART log has CRLF line ends).
+analysis/data/* -text
+
+*.npz binary
+*.pt  binary
+*.png binary
+*.pdf binary

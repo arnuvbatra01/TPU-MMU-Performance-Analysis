@@ -580,7 +580,7 @@ def main(argv: list[str] | None = None) -> None:
 
     from . import ui
 
-    if not C.QMODEL_PATH.exists():
+    if not C.model_file(C.QMODEL_PATH).exists():
         raise SystemExit(f"{C.QMODEL_PATH} not found: run `python -m MNIST.build_all` first")
     q = golden.QModel.load()
     if a.screenshot:

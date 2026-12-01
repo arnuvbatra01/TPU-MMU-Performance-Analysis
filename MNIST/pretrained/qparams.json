@@ -1,0 +1,45 @@
+{
+  "spec_version": "1.1.0",
+  "seed": 6800,
+  "fx": 7,
+  "fw1": 7,
+  "fw2": 6,
+  "fh": 3,
+  "fo": 1,
+  "s1": 11,
+  "s2": 8,
+  "calib": {
+    "images": 10000,
+    "percentile": 99.99,
+    "p_hidden": 13.603988647460938,
+    "p_logits": 32.80694580078125,
+    "chosen": "percentile",
+    "hidden_stat": "post-ReLU |h| (float model)"
+  },
+  "float_acc": 0.9733,
+  "int_acc": 0.9727,
+  "logit_sat": 0.0,
+  "hidden_sat": 3.125e-06,
+  "hidden_zero": 0.4512046875,
+  "max_abs_acc": 337891,
+  "h_acc_range": [
+    -337891,
+    278836
+  ],
+  "logit_acc_range": [
+    -18857,
+    8795
+  ],
+  "int_minus_float": -0.0006000000000000449,
+  "meets_targets": true,
+  "targets": {
+    "float_acc": 0.97,
+    "int_drop": 0.005,
+    "logit_sat": 0.001
+  },
+  "max_abs_W1": 116,
+  "max_abs_W2": 70,
+  "max_abs_b1": 8188,
+  "max_abs_b2": 96,
+  "n_test": 10000
+}

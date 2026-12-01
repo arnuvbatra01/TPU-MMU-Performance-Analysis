@@ -1,0 +1,14 @@
+# Not needed in the image. The model comes from MNIST/pretrained and the
+# Dockerfile downloads the test set, so a local build cannot change the results.
+.git
+.venv
+.Xil
+**/__pycache__
+**/.pytest_cache
+MNIST/artifacts
+MNIST/data
+MNIST/results
+RTL/verif/build
+RTL/verif/vectors
+board/build
+reproduce_out

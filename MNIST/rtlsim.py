@@ -74,7 +74,9 @@ def build(trace: bool = False, force: bool = False, verbose: bool = False) -> Pa
     obj.mkdir(parents=True, exist_ok=True)
     # --x-initial unique: registers and RAMs without a reset start with random
     # contents (seeded per run), so nothing can pass by relying on zeros.
-    cmd = ["verilator", "--binary", "--timing", "-Wno-fatal", "-j", "0", "-O2",
+    # INITIALDLY is an error: it means '<=' runs as '=', which hangs the testbench.
+    cmd = ["verilator", "--binary", "--timing", "-Wno-fatal", "-Werror-INITIALDLY",
+           "-j", "0", "-O2",
            "--x-initial", "unique", "--x-assign", "unique",
            "--top-module", "tb_tpu", "-Mdir", str(obj), "-o", "tb_tpu"]
     if trace:

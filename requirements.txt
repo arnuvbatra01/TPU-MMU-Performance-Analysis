@@ -1,0 +1,4 @@
+# For reproduce.py and the Docker image (Python 3.13). Training, the tests and
+# the draw app need MNIST/requirements.txt instead.
+numpy==2.5.4
+matplotlib==3.11.2

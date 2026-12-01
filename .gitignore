@@ -21,3 +21,6 @@ RTL/verif/build/
 board/build/
 # Xilinx tools scratch (xsct drops .Xil/ in the working directory)
 .Xil/
+
+# python reproduce.py output
+reproduce_out/

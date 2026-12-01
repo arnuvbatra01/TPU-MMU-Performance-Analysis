@@ -74,25 +74,24 @@ module tb_tpu;
         .error         (error),
         .display_num   (display_num)
     );
-
     // ----------------------------------------------------------- AXI4-Lite
     task automatic axi_write(input logic [REG_ADDR_W-1:0] addr, input logic [31:0] data);
         @(posedge clk);
-        awaddr <= addr; awvalid <= 1'b1; wdata <= data; wvalid <= 1'b1;
+        #1 awaddr = addr; awvalid = 1'b1; wdata = data; wvalid = 1'b1;
         do @(posedge clk); while (!(awready && wready));
-        awvalid <= 1'b0; wvalid <= 1'b0; bready <= 1'b1;
+        #1 awvalid = 1'b0; wvalid = 1'b0; bready = 1'b1;
         do @(posedge clk); while (!bvalid);
-        bready <= 1'b0;
+        #1 bready = 1'b0;
     endtask
 
     task automatic axi_read(input logic [REG_ADDR_W-1:0] addr, output logic [31:0] data);
         @(posedge clk);
-        araddr <= addr; arvalid <= 1'b1;
+        #1 araddr = addr; arvalid = 1'b1;
         do @(posedge clk); while (!arready);
-        arvalid <= 1'b0; rready <= 1'b1;
+        #1 arvalid = 1'b0; rready = 1'b1;
         do @(posedge clk); while (!rvalid);
         data = rdata;
-        rready <= 1'b0;
+        #1 rready = 1'b0;
     endtask
 
     // -------------------------------------------------------------- Stream
@@ -103,14 +102,28 @@ module tb_tpu;
     int                s_ptr = 0, s_end = 0;
     int                stall_pct = 0;
     logic              s_gate = 1'b1;
+    logic              s_load = 1'b0, next_inf = 1'b0;   // set up the next run's stream
+    int                next_ptr = 0, next_end = 0;
 
     assign tvalid = (s_ptr < s_end) && s_gate;
     assign tdata  = s_inf ? inf_mem[s_ptr] : pre_mem[s_ptr];
 
     always @(posedge clk) begin
-        if (tvalid && tready) s_ptr <= s_ptr + 1;
+        if (s_load) begin
+            s_inf <= next_inf; s_ptr <= next_ptr; s_end <= next_end;
+        end else if (tvalid && tready) begin
+            s_ptr <= s_ptr + 1;
+        end
         s_gate <= (stall_pct == 0) || (($urandom % 100) >= stall_pct);
     end
+
+    // Offer words first .. last-1 of the INFER (inf = 1) or PRELOAD data.
+    task automatic load_stream(input logic inf, input int first, input int last);
+        @(posedge clk);
+        #1 next_inf = inf; next_ptr = first; next_end = last; s_load = 1'b1;
+        @(posedge clk);
+        #1 s_load = 1'b0;
+    endtask
 
     // ------------------------------------------------------------ Test flow
     string             prog_file, pre_file, inf_file, expect_file, vcd_file;
@@ -181,7 +194,7 @@ module tb_tpu;
         if (have_expect) $readmemh(expect_file, expect_mem, 0, out_words * nbatch - 1);
 
         repeat (5) @(posedge clk);
-        aresetn <= 1'b1;
+        #1 aresetn = 1'b1;
         repeat (2) @(posedge clk);
 
         axi_read(REG_ID, v);
@@ -204,12 +217,12 @@ module tb_tpu;
         axi_write(REG_THROTTLE, 32'(throttle));
 
         // PRELOAD
-        s_inf <= 1'b0; s_ptr <= 0; s_end <= pre_words;
+        load_stream(1'b0, 0, pre_words);
         run_program("PRELOAD", 0);
 
         // INFER, once per batch
         for (int b = 0; b < nbatch; b++) begin
-            s_inf <= 1'b1; s_ptr <= b * inf_words; s_end <= (b + 1) * inf_words;
+            load_stream(1'b1, b * inf_words, (b + 1) * inf_words);
             run_program($sformatf("INFER%0d", b), pc_infer);
             for (int w = 0; w < out_words; w++) begin
                 axi_read(REG_OUT + REG_ADDR_W'(8 * w), lo);

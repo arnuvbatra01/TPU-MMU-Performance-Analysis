@@ -1,7 +1,7 @@
 """Shared fixtures. Run from ESE_6800/: `pytest tests/python`.
 
-The trained model is the only slow input; if artifacts/model_fp32.pt or
-qmodel.npz are missing they are built once (train ~20 s, quantize ~2 s).
+The trained model comes from MNIST/artifacts if it was built here, else from
+MNIST/pretrained. It is only trained (~20 s) if neither has it.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from MNIST import config as C  # noqa: E402
 def model():
     from MNIST import train
 
-    if not C.MODEL_FP32_PATH.exists():
+    if not C.model_file(C.MODEL_FP32_PATH).exists():
         m, info = train.train(verbose=False)
         train.save(m, info)
     return train.load()
@@ -32,7 +32,7 @@ def model():
 def q(model):
     from MNIST import golden, quantize
 
-    if not (C.QMODEL_PATH.exists() and C.QPARAMS_PATH.exists()):
+    if not all(C.model_file(p).exists() for p in (C.QMODEL_PATH, C.QPARAMS_PATH)):
         qm, qp = quantize.quantize(model, verbose=False)
         quantize.save(qm, qp)
     return golden.QModel.load()
