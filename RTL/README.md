@@ -4,8 +4,12 @@ An 8x8 weight-stationary systolic array with a sequencer, three on-chip
 memories and a DMA sink. It runs the programs `MNIST/compiler.py` generates and
 matches `MNIST/golden.py` bit for bit in simulation.
 
-Status: simulated only (Verilator). It has not been through Vivado synthesis,
-timing or the board yet.
+Status: working on the Blackboard at 90.909 MHz. All 95 rows of the board sweep
+(19 configs x 5 DDR throttles) are bit-exact with golden. Compared with the
+Verilator counters, the active, weight-stall and weight-load cycles and the DDR
+bytes are identical, and total cycles are within 0.017 %. Check 3 of
+`reproduce.py` repeats that comparison, and the results are in
+`analysis/README.md`.
 
 ```sh
 python -m MNIST.rtlsim                 # demo config on the RTL, compared with golden
@@ -14,7 +18,13 @@ python -m MNIST.rtlsim --lint          # verilator -Wall on RTL/src
 pytest tests/python/test_rtl.py        # the full RTL test set (about 10 s)
 ```
 
-Needs Verilator 5 or later. Constants shared with Python live in
+Needs Verilator 5 or later, g++ and make. The Docker image (see the top-level
+README) has them. The testbench changes its inputs just after the clock edge
+(`#1 x = ...`) instead of with `<=`. `rtlsim` turns Verilator's INITIALDLY
+warning into an error, because it means `<=` runs as `=`, which hangs the
+testbench.
+
+Constants shared with Python live in
 `src/tpu_pkg.sv`, which is generated from `MNIST/config.py`
 (`python -m MNIST.rtlgen`); do not edit it by hand.
 
@@ -22,6 +32,7 @@ Needs Verilator 5 or later. Constants shared with Python live in
 
 | File | Role | From tiny-tpu? |
 | --- | --- | --- |
+| `src/tpu_pkg.sv` | Sizes, opcodes, instruction fields and register offsets (generated) | New |
 | `src/PE.sv` | Processing element: int8 x int8 multiply-accumulate, shadow and active weight | Adapted: integer math, direct shadow write, no `pe_enabled` or overflow flag |
 | `src/systolic.sv` | 8x8 array of PEs | Rewritten with generate loops; same wiring pattern as the 2x2 |
 | `src/bias_child.sv`, `bias_parent.sv` | ACTIVATE stage 1: accumulator + int32 bias | Adapted: integer add, 8 columns |
@@ -152,23 +163,28 @@ Counters: `total` counts every cycle from START to HALT. Each cycle is also at
 most one of `active` (a row is being fed), `dmawait` (not feeding, stalled in
 `WAIT`) or `wstall` (not feeding, current instruction is `LOAD_W` or `MATMUL`);
 what is left is fetch, `ACTIVATE` and drain. `wload` counts loader cycles and
-overlaps the others. `MNIST/perfmodel.py` predicts all six exactly.
+overlaps the others. `MNIST/perfmodel.py` predicts all six exactly in
+simulation. On the board only `dmawait`, and so `total`, differs, by at most
+1.3 cycles per run.
 
 ## Firmware sequence
 
-Untested sketch; the names come from `program.h` and `tpu_regs.h`.
+This is what `board/firmware/src/tpu_demo.c` does, without its error checks.
+The names come from `program.h` and `tpu_regs.h`.
 
 ```c
 const tpu_config_t *cfg = &TPU_CONFIGS[i];
 
 /* once per config */
-wr(TPU_REG_THROTTLE, N);
 wr(TPU_REG_IMEM_ADDR, 0);
 for (k = 0; k < cfg->len; k++) {
     wr(TPU_REG_IMEM_LO, (uint32_t)cfg->prog[k]);
     wr(TPU_REG_IMEM_HI, (uint32_t)(cfg->prog[k] >> 32));
 }
 run(cfg->preload_xfers, cfg->n_preload_xfers, 0);            /* PRELOAD at PC 0 */
+
+/* once per sweep row */
+wr(TPU_REG_THROTTLE, N);
 
 /* once per batch */
 run(cfg->infer_xfers, cfg->n_infer_xfers, cfg->pc_infer);
@@ -178,7 +194,8 @@ total += rd(TPU_REG_CYC_TOTAL);  /* and the other counters */
 
 /* run(): copy the transfers back to back into one 64-byte-aligned buffer,
  * flush the cache for it, start ONE MM2S transfer of the whole buffer, then
- * wr(PC, pc); wr(CTRL, TPU_CTRL_START); poll STATUS until TPU_STATUS_DONE. */
+ * wr(PC, pc); wr(CTRL, TPU_CTRL_START); poll STATUS until TPU_STATUS_DONE.
+ * The firmware then waits for the DMA to finish and checks DDR_BYTES. */
 ```
 
 Start the DMA transfer before START and send a program's data as one buffer.
@@ -188,19 +205,27 @@ the second transfer is counted as DMA wait.
 
 ## Vivado
 
-- Add `src/*.sv`, `src/tpu_top.v` and the display files from
-  `examples/counter` (`display_num.sv`, `mx4_decoder.sv`, `single_decoder.sv`).
-  Add `tpu_top` to the block design as a module, as with `dma_display`.
-- AXI DMA: MM2S only, scatter-gather off, stream data width 64, buffer length
-  register at least 16 bits (the largest stream is 57,472 bytes; the default
-  14 bits is too small).
-- Connect `s_axi` to the PS master through the interconnect and give it a 4 KB
-  address range; `s_axis` to the DMA's `M_AXIS_MM2S`.
-- The 64 multipliers fit the XC7Z007S's 66 DSP48s. The memories need about 24
-  of its 50 block RAMs by my count. Neither number is from a Vivado run.
-- The clock is whatever FCLK the design closes timing at. The longest paths
-  should be IMEM output -> decode -> IMEM address, and the requantize stage.
-  If 100 MHz fails, lower FCLK and pass `--fclk` to the harness.
+`board/vivado/build.tcl` builds the whole design. `board/README.md` has the
+block design, the address map and the full timing table.
+
+- The sources are `src/*.sv`, `src/tpu_top.v` and the display files from
+  `examples/counter` (`display_num.sv`, `mx4_decoder.sv`,
+  `single_decoder.sv`). `tpu_top` goes into the block design as a module, as
+  with `dma_display`.
+- AXI DMA: MM2S only, scatter-gather off, 64-bit stream, 23-bit length
+  register. The largest stream is 57,472 bytes, so the default 14 bits is too
+  small.
+- `s_axi` connects to the PS master through the interconnect, with a 4 KB
+  address range. `s_axis` connects to the DMA's `M_AXIS_MM2S`.
+- At 90.909 MHz the block design meets timing with 0.139 ns to spare. It uses
+  8,762 LUTs (61 %), 5,592 flip-flops, 26 of the 50 block RAM tiles and no
+  DSP48s.
+- Vivado builds the 64 multipliers from LUTs. In a 100 MHz build,
+  `(* use_dsp = "yes" *)` on `pe` moved them to DSP48s (64 of 66) and cut the
+  LUTs from 8,786 to 3,876 (27 %). The committed RTL does not use it.
+- At 100 MHz the design misses timing by 0.418 ns (0.385 ns with the DSPs).
+  Every failing path in the committed design is in ACTIVATE's requantize stage
+  (`relu_child`).
 
 ## What the tests cover
 
@@ -216,5 +241,7 @@ the second transfer is counted as DMA wait.
 - Registers and RAMs without a reset start with random contents.
 - Lint clean under `verilator -Wall`; `tpu_pkg.sv` matches `config.py`.
 
-Not covered: `MATMUL` with swap = 0 (the compiler never emits it), SOFT_RESET,
-and anything Vivado or the board would find.
+Not covered by pytest: `MATMUL` with swap = 0 (the compiler never emits it) and
+SOFT_RESET. The firmware uses SOFT_RESET only to recover from a failed run, and
+the recorded sweep had none. Timing and the real AXI DMA can only be tested on
+the board.

@@ -4,8 +4,13 @@ Draw a digit on the laptop. The app shows what the board predicts next to the
 golden model's prediction. The board also puts its digit on the seven-segment
 display.
 
-Needs `MNIST/artifacts/qmodel.npz`, so run `python -m MNIST.build_all` once
-first. On openSUSE, tkinter comes from `sudo zypper install python311-tk`.
+Install the packages with `pip install -r MNIST/requirements.txt`. On openSUSE,
+tkinter comes from `sudo zypper install python311-tk`.
+
+The golden model is the one in `MNIST/artifacts/` if there is one, else the
+shipped one in `MNIST/pretrained/`, so you don't have to build anything first.
+With a board, it must be the model the firmware was built with, or the logits
+will not match (see `MNIST/README.md`).
 
 ```sh
 python -m draw.draw_app                                  # Offline: golden.py only
@@ -59,14 +64,15 @@ centred into 28x28, shift so the centre of mass sits at (14, 14), blur with
 sigma 0.5, then x = pixel >> 1. Real MNIST digits also centre at (14.0, 14.0)
 and their longer side is always 20 px. Sigma 0.5 scored best on training
 images (`PRE_BLUR_SIGMA` in `MNIST/config.py`). Upscaled and thresholded MNIST
-test digits keep 97.1 % accuracy, against 97.35 % for the originals (test 12
-allows a 2-point drop).
+test digits keep 97.15 % accuracy with the shipped model, against 97.27 % for
+the originals (test 12 allows a 2-point drop).
 
 ## Samples
 
 Press a digit key after drawing to save a labelled sample. Commit the files:
 `pytest` checks that preprocessing still gives the same result for every
 sample, and once there are 20 or more it checks the >= 90 % accuracy target.
+There are no samples in the repo yet, so that test is skipped.
 
 ## Serial protocol (`protocol.py`)
 
@@ -77,6 +83,17 @@ sample, and once there are 20 or more it checks the >= 90 % accuracy target.
 | Board -> laptop | `A5 5A 'E'`, error code (4 B) |
 
 The reader resyncs on `A5 5A`, so debug prints from the board are harmless.
-Each request times out after 2 s and is retried once. The guide doesn't define
-error codes yet; the codes in `config.BOARD_ERRORS` are a proposal for the
-firmware owner.
+Each request times out after 2 s and is retried once.
+
+The guide doesn't define the error codes. The firmware
+(`board/firmware/src/tpu_demo.c`) and `config.BOARD_ERRORS` use these:
+
+| Code | Meaning |
+| --- | --- |
+| 1 | Bad checksum |
+| 2 | Bad or truncated frame: no byte arrived for 250 ms |
+| 3 | Accelerator timeout |
+| 4 | Accelerator error |
+
+After 3 or 4 the firmware soft-resets the TPU, resets the DMA and keeps
+serving. The weights stay pinned.

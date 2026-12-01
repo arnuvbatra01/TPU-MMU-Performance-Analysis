@@ -2,8 +2,8 @@
 
 The sweep from `board/` (19 configs x 5 DDR throttles, all 1,000 test images
 per row) measured on the Blackboard at 90.909 MHz on 2026-11-23, with the
-figures and tables made from it. The tables behind the numbers below are in
-`summary.md`.
+figures and tables made from it. `summary.md` has the tables behind most of
+the numbers below, but not the rooflines' GOPS and ops per DDR byte.
 
 ```sh
 # record (board plugged in): start the capture, then program and run
@@ -14,13 +14,17 @@ xsct board/firmware/run.tcl
 python -m analysis.plot_sweep
 ```
 
+`python reproduce.py`, with or without Docker, redraws all seven figures from
+the same CSV into its output folder. It fails if `summary.md` comes out
+different, but it does not compare the images (see the top-level README).
+
 | Path | What it is |
 | --- | --- |
 | `data/results.csv` | The board's 95 rows (columns: `config.CSV_COLUMNS`). Measured, so keep it |
 | `data/results_raw.log` | Everything the board printed during the capture, self-test included |
 | `plot_sweep.py` | Reads the CSV, predicts every row with `MNIST/perfmodel.py`, draws the figures, writes `summary.md` |
-| `figures/fig*.png`, `.pdf` | The figures (PDF for the report) |
-| `summary.md` | Checks and the tables behind every figure (generated) |
+| `figures/fig*.png`, `.pdf` | The figures (PDF for the report). 6 and 7 compare CMEM with normal, 1-4 show the whole sweep, and 5 checks the board against the model |
+| `summary.md` | Checks, throughput, cycle and speedup tables (generated) |
 
 The guide's four report figures, in the harness's own format, come from the
 same CSV: `python -m MNIST.harness figures --csv analysis/data/results.csv
@@ -128,3 +132,4 @@ CMEM.
 - Colours: throttle is ordinal (each step halves the bandwidth), so it is one
   blue ramp, darker = more bandwidth; the cycle categories use fixed
   categorical slots. Both were checked with the data-viz palette validator.
+  Figures 6 and 7 reuse two of those slots: orange for normal, blue for CMEM.

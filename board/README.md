@@ -22,6 +22,10 @@ python -m serial.tools.miniterm /dev/ttyUSB1 115200      # in another terminal
 xsct board/firmware/run.tcl
 ```
 
+`build_all` uses the model in `MNIST/artifacts/` if there is one, else the
+shipped one in `MNIST/pretrained/`, which the recorded sweep ran. To make sure
+you build the shipped model, delete `MNIST/artifacts/` first.
+
 ## Draw demo
 
 After `run.tcl`, close miniterm (two programs reading one port split the
@@ -84,17 +88,19 @@ Each stage prints PASS or stops with FAIL, the reason, `STATUS` and
 | [6] Sweep | 19 configs x 5 throttles on all 1,000 images: one `CSV,` line each, then `DONE` | A row prints `FAIL <config> throttle <N>: <reason>` instead of CSV; the TPU is recovered and the sweep goes on |
 | [7] Serve | Reloads the demo config, then waits for image frames from the draw app; one line per frame on the UART | Error frames, see Draw demo |
 
-Demo config (`P = 800`, all weights pinned, `B = 1`). The Verilator numbers
-to compare with the board:
+Demo config (`P = 800`, all weights pinned, `B = 1`). These are the Verilator
+numbers. The recorded board run (`analysis/data/results_raw.log`) got exactly
+the same for PRELOAD and for image 0:
 
 | Run | total | active | wstall | dmawait | ddr_bytes |
 | --- | --- | --- | --- | --- | --- |
 | PRELOAD | 6,444 | 0 | 0 | 6,438 | 51,520 |
 | INFER (one image) | 6,728 | 800 | 5,550 | 104 | 832 |
 
-The simulation assumes the stream always has data waiting. On the board,
-`dmawait` can be larger if the DMA cannot deliver one 8-byte beat per cycle.
-The other counters should match exactly.
+The simulation assumes the stream always has data waiting. The real DMA can
+add a few cycles of `dmawait`: the 1,000 self-test images took 6,728 to 6,750
+cycles each. A much larger `dmawait` means the DMA is not delivering one 8-byte
+beat per cycle. The other counters should match exactly.
 
 ## Clock and timing
 
@@ -109,7 +115,7 @@ The other counters should match exactly.
 
 At 100 MHz every failing path is ACTIVATE's requantize stage (`relu_child`):
 the rounding add, the 34-bit arithmetic shift and the clip in one cycle, 18
-logic levels. `RTL/README.md` predicted this path. Vivado also builds the 64 PE
+logic levels. Vivado also builds the 64 PE
 multipliers from LUTs unless `pe` carries `use_dsp`. That attribute halves the
 LUT count but does not fix the requantize path. Cycle counts do not depend on
 the clock; `config.F_CLK_HZ` is 90.909 MHz, which the harness and `analysis/`
@@ -133,3 +139,9 @@ once, then only `THROTTLE` changes between its five rows. The counters in a
 row are summed over the INFER runs only (125 batches of 8, or 1,000 of 1 for
 the demo config), as `harness.predicted_ddr_bytes` expects. The throttle
 values come from `TPU_THROTTLES` in `program.h` (`config.THROTTLES`).
+
+The recorded sweep (2026-11-23) has 95 rows, none failed, and took 5.9 s.
+Keeping all the weights in CMEM was 1.04x faster than streaming them at full
+DDR speed, and 5.98x faster at 1/16 speed (B = 8, prefetch on). See
+`analysis/README.md`. Capturing again with `--out analysis/data` replaces this
+recorded data.
