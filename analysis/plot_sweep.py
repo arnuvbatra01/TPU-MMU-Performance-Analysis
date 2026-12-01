@@ -274,6 +274,61 @@ def fig_cmem_vs_normal(good: list[dict], f_clk: float, plt) -> list[Path]:
     return _save(fig, "fig6_cmem_vs_normal")
 
 
+def fig_roofline_cmem_vs_normal(good: list[dict], f_clk: float, plt) -> list[Path]:
+    """The roofline with only the fig_cmem_vs_normal rows: P = 0 and P = 800, prefetch on."""
+    from matplotlib.ticker import FixedLocator, NullLocator, StrMethodFormatter
+
+    fig, ax = plt.subplots(figsize=(5.4, 3.9))
+    peak = C.PEAK_OPS_PER_CYCLE * f_clk / 1e9
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(6, 300)
+    ax.set_ylim(0.33, 18)
+    x = np.geomspace(6, 300, 400)
+    ax.plot(x, np.full_like(x, peak), color=INK2, lw=1.2, zorder=2)
+    ax.text(6.4, peak * 1.06, f"Compute peak: {peak:.1f} GOPS", fontsize=7.5, color=INK2)
+
+    normal = [one(good, P=0, prefetch=1, throttle=t) for t in C.THROTTLES]
+    cmem = [one(good, P=C.N_TILES, prefetch=1, throttle=t) for t in C.THROTTLES]
+    for t, n, c in zip(C.THROTTLES, normal, cmem):
+        bw = C.BEAT_BYTES / t * f_clk / 1e9                         # GB/s
+        sloped = x[bw * x <= peak]
+        ax.plot(np.append(sloped, peak / bw), np.append(bw * sloped, peak), color=AXIS, lw=1.0,
+                zorder=1)
+        (xa, ya), (xb, yb) = ax.transData.transform([(8, bw * 8), (16, bw * 16)])
+        ax.annotate(f"{bw * 1e3:.0f} MB/s", (8, bw * 8), xytext=(-2, 3),
+                    textcoords="offset points", fontsize=7, color=INK2,
+                    rotation=np.degrees(np.arctan2(yb - ya, xb - xa)), rotation_mode="anchor")
+        ax.annotate("", (c["intensity"], c["gops"]), (n["intensity"], n["gops"]), zorder=2,
+                    arrowprops={"arrowstyle": "-|>", "color": MUTED, "lw": 0.8,
+                                "shrinkA": 5, "shrinkB": 4, "mutation_scale": 7})
+    for rs, name, color in ((normal, "Normal: weights streamed from DDR", "#eb6834"),
+                            (cmem, "CMEM: weights kept on-chip", "#2a78d6")):
+        ax.scatter([r["intensity"] for r in rs], [r["gops"] for r in rs], s=42, zorder=4,
+                   color=color, edgecolor=SURFACE, linewidths=1.0, label=name)
+
+    x0, x1 = normal[0]["intensity"], cmem[0]["intensity"]
+    ax.annotate("", (x1, 0.375), (x0, 0.375),
+                arrowprops={"arrowstyle": "<|-|>", "color": INK2, "lw": 0.8,
+                            "shrinkA": 0, "shrinkB": 0, "mutation_scale": 7})
+    ax.text(np.sqrt(x0 * x1), 0.4, f"{x1 / x0:.1f}x more ops per DDR byte", fontsize=7.5,
+            color=INK, ha="center")
+    ax.xaxis.set_major_locator(FixedLocator([10, 20, 50, 100, 200]))
+    ax.yaxis.set_major_locator(FixedLocator([0.5, 1, 2, 5, 10]))
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_minor_locator(NullLocator())
+        axis.set_major_formatter(StrMethodFormatter("{x:g}"))
+    ax.set_xlabel("Operational intensity (ops per DDR byte)")
+    ax.set_ylabel("Achieved GOPS")
+    ax.set_title("Roofline: CMEM needs far less DDR, so it runs faster", pad=24)
+    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=2, handletextpad=0.2,
+              columnspacing=0.8, borderpad=0, borderaxespad=0.4)
+    fig.text(0.0, -0.04, "Gray lines: DDR roofs. Each arrow joins the two setups at one DDR speed. "
+             "Batch of 8;\nthe one-time CMEM load is not counted. Ops = 2 x 51,200 MACs per image, "
+             "padding included.", fontsize=7, color=MUTED, va="top")
+    return _save(fig, "fig7_roofline_cmem_vs_normal")
+
+
 def fig_validation(rows: list[dict], plt) -> list[Path]:
     """The board against the compiler (DDR bytes) and the cycle model (perfmodel)."""
     fig, (a, b) = plt.subplots(1, 2, figsize=(7.0, 2.9), gridspec_kw={"wspace": 0.3})
@@ -399,6 +454,7 @@ def main(argv: list[str] | None = None) -> None:
     paths += fig_roofline(good, a.fclk, plt)
     paths += fig_validation(rows, plt)
     paths += fig_cmem_vs_normal(good, a.fclk, plt)
+    paths += fig_roofline_cmem_vs_normal(good, a.fclk, plt)
     plt.close("all")
     SUMMARY.write_text(summary(rows, good, a.fclk, a.csv.resolve()))
     print(f"[analysis] {len(rows)} rows; {len(paths)} figure files -> {FIG_DIR}; table -> {SUMMARY}")

@@ -51,6 +51,23 @@ CMEM would look better (1.85x at N = 1, 6.29x at N = 16). With everything
 pinned the prefetch-on and prefetch-off programs are identical. The input
 images come from DDR in both cases, so CMEM slows down with bandwidth too.
 
+The same ten runs on a roofline:
+
+![CMEM vs normal roofline](figures/fig7_roofline_cmem_vs_normal.png)
+
+- **Normal is limited by DDR.** It does 14.3 ops per DDR byte and reaches
+  92-99.7 % of its roof at every speed. At 727 MB/s that roof (10.4 GOPS) is
+  already close to the compute peak (11.6), so CMEM has little left to gain.
+- **CMEM needs 9.2x less DDR traffic** (784 bytes per image instead of 7,184),
+  so it does 130.6 ops per DDR byte. Its roof is then the compute peak at every
+  speed except 45 MB/s, where it is still DDR (5.9 GOPS).
+- **CMEM stays below its roof** (49-85 % of it). The roofline assumes transfers
+  and compute overlap, but the program waits for the whole input batch before
+  its first MATMUL. That is 784 x N cycles per batch, and the measured DMA wait
+  matches it within 15 cycles. At N = 1 to 8 this wait is 68-95 % of the gap.
+  At N = 16 the input transfer sets the roof, and the gap is mostly the 6,400
+  compute cycles per batch that do not overlap it.
+
 The other figures look inside this comparison: partial pinning, prefetch, and
 where the cycles go.
 
@@ -106,8 +123,8 @@ CMEM.
 - Throughput is the accelerator's: images x f_clk / the TPU's own cycle
   counter (START to HALT). The ARM's copies and cache flushes between runs
   are not included.
-- Rows that are not bit-exact are left out of figures 1-4 and 6 and listed as a
-  warning (none in this run).
+- Rows that are not bit-exact are left out of figures 1-4, 6 and 7 and listed as
+  a warning (none in this run).
 - Colours: throttle is ordinal (each step halves the bandwidth), so it is one
   blue ramp, darker = more bandwidth; the cycle categories use fixed
   categorical slots. Both were checked with the data-viz palette validator.
